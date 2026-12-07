@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local state
+omnipilot/state/*.json
+omnipilot/state/
+!omnipilot/state/__init__.py
+
+# Config that may hold local overrides
+config/
+
+# Screenshot & output artifacts
+*.xlsx
+screenshots/
+output/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.log
+.pytest_cache/

@@ -1,0 +1,18 @@
+# OmniPilot AI — dependencies
+# core dependencies (Phase 0)
+requests>=2.31
+pydantic>=2.6
+
+# Phase 1+ (installed as phases progress — keep the full set ready)
+langgraph>=0.0.40
+langchain-core>=0.2
+playwright>=1.44
+pyautogui>=0.9.54
+pillow>=10.0
+numpy>=1.26
+opencv-python>=4.8
+fastapi>=0.110
+uvicorn>=0.29
+streamlit>=1.35
+openpyxl>=3.1
+mcp>=1.0
