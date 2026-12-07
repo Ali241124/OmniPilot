@@ -1,0 +1,104 @@
+# OmniPilot AI
+
+Autonomous computer-use & workflow-automation agent — local-first, multi-agent.
+Understands a natural-language instruction, observes the screen, plans,
+executes, and verifies.
+
+## Quick start
+
+```powershell
+# 1. Ollama running with the models
+ollama serve
+ollama pull qwen2.5:7b      # text / planner
+ollama pull qwen2.5vl:7b    # vision (screenshots)
+
+# 2. Set up the project
+python -m venv .venv
+./.venv/Scripts/activate
+pip install -r requirements.txt
+
+# 3. Use the CLI
+python -m omnipilot health
+python -m omnipilot plan "Open Chrome, visit example.com, note the title"
+python -m omnipilot status <task_id>
+python -m omnipilot shot demo
+python -m omnipilot describe screenshots/<png> "what app is open"
+python -m omnipilot type "Hello"          # dry-run, no real input
+```
+
+## Architecture
+
+```
+        instruction (natural language)
+                    │
+                ┌───▼───┐
+                │ Planner│  agents/planner.py
+                └───┬───┘   → TaskStep[] tagged by surface
+                    │
+        ┌───────────┼───────────────┐
+        │           │               │
+   browser      desktop          file/excel
+   (Phase 4)    (Phases 3/5)     (later)
+        │           │               │
+   Playwright  PyAutoGUI         openpyxl
+   DOM grounding  vision grounding
+                    │
+                ┌───▼───┐
+                │ Verify│  Phase 6
+                └───────┘
+```
+
+- **Planner** (`omnipilot/agents/planner.py`) — breaks the goal into
+  atomic, ordered steps, each tagged with the tool *surface* that
+  performs it. Pure data, nothing executed.
+- **Vision** (`omnipilot/agents/vision.py`) — `describe()` and
+  `locate()` against a screenshot via the local vision model.
+- **Desktop** (`omnipilot/tools/desktop.py`) — PyAutoGUI wrapper with a
+  `dry_run` mode; every action is logged for later verification.
+- **Browser** (`omnipilot/tools/browser.py`) — Playwright chromium wrapper.
+  DOM-based grounding: locate elements by CSS selector or accessibility
+  role, get their real viewport boxes, click/type without raw coordinates.
+  Headless by default; `--headed` shows the window.
+- **Screenshots** (`omnipilot/tools/screenshots.py`) — capture the
+  primary screen to timestamped PNGs.
+- **State** (`omnipilot/state/task_state.py`) — `Task` / `TaskStep`
+  models, persisted to `omnipilot/state/<task_id>.json`.
+- **LLM** (`omnipilot/llm/__init__.py`) — local Ollama client
+  (OpenAI-compatible API); `chat()` for text, `chat_with_image()` for
+  vision. No API keys, 100% free.
+
+## Phases
+
+| Phase | Status |
+|---|---|
+| 0 — scaffolding, Ollama client | ✅ |
+| 1 — NLU + Planner + task state | ✅ |
+| 2 — screenshot capture + Vision agent | ✅ |
+| 3 — mouse/keyboard automation (dry-run) | ✅ |
+| 4 — browser automation (Playwright, DOM grounding) | ✅ |
+| 5 — multi-step autonomous workflow (LangGraph) | ⏸ |
+| 6 — verification & self-correction | ⏸ |
+| 7 — MCP tool integration | ⏸ |
+| 8 — human-in-the-loop, safety, FastAPI + Streamlit UI | ⏸ |
+
+## Grounding strategy (decided)
+
+- **Browser:** Playwright's DOM / accessibility tree gives reliable
+  coordinates — use it. Vision is a fallback.
+- **Desktop apps:** no DOM, so vision (`qwen2.5vl:7b`) locates
+  elements; OCR (Tesseract) is the planned high-precision fallback.
+
+## Safety
+
+- Desktop input is **dry-run by default** (`omnipilot type`/`click`).
+  Pass `--live` to actually drive the mouse/keyboard.
+- `pyautogui.FAILSAFE` is on: slam the mouse to the top-left corner to
+  abort any live automation.
+- Phase 8 adds human approval before sensitive actions (sending mail,
+  submitting forms).
+
+## Testing
+
+```
+./.venv/Scripts/python -m pytest tests/ -q
+```

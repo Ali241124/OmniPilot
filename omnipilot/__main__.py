@@ -69,6 +69,14 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--live", action="store_true",
                       help="actually move the cursor and click")
 
+    sb = sub.add_parser("browse", help="Open a URL in Playwright chromium (headless by default)")
+    sb.add_argument("url")
+    sb.add_argument("--headed", action="store_true", help="show the browser window")
+    sb.add_argument("--find", default="", help="CSS selector to locate on the page")
+    sb.add_argument("--find-role", default="", help="accessibility role to locate (e.g. button)")
+    sb.add_argument("--find-name", default="", help="role name, e.g. 'Apply'")
+    sb.add_argument("--text", action="store_true", help="print a text snippet of the page")
+
     args = p.parse_args(argv)
     llm = OllamaClient()
 
@@ -117,6 +125,30 @@ def main(argv: list[str] | None = None) -> int:
             ctrl.click(args.x, args.y)
         print(f"mode: {'LIVE' if live else 'dry-run'}\n")
         print(ctrl.summary())
+        return 0
+
+    if args.cmd == "browse":
+        from omnipilot.tools.browser import BrowserController
+        with BrowserController(headless=not args.headed) as b:
+            title = b.goto(args.url)
+            print(f"URL   : {args.url}")
+            print(f"Title : {title}")
+            if args.find:
+                hit = b.find(args.find)
+                print(f"find    : {'OK' if hit.found else 'NOT FOUND'} {args.find}")
+                if hit.box:
+                    print(f"box     : {hit.box}")
+                if hit.text:
+                    print(f"text    : {hit.text[:120]}")
+            if args.find_role:
+                hit = b.find_by_role(args.find_role, name=args.find_name or None)
+                print(f"role    : {'OK' if hit.found else 'NOT FOUND'} {args.find_role}"
+                      + (f" '{args.find_name}'" if args.find_name else ""))
+                if hit.box:
+                    print(f"center  : {hit.center}")
+            if args.text:
+                print("\n--- page text (first 4000 chars) ---")
+                print(b.page_text_snippet())
         return 0
 
     # plan
