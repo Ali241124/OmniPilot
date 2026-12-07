@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OmniPilot</title>
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --line:#30363d;
+          --text:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922;
+          --bad:#f85149; --accent:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:14px 22px;
+           border-bottom:1px solid var(--line); background:var(--panel);
+           position:sticky; top:0; z-index:5; }
+  header h1 { font-size:16px; margin:0; letter-spacing:.2px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); }
+  .grow { flex:1; }
+  main { max-width:1080px; margin:0 auto; padding:22px; display:grid; gap:18px; }
+  section { background:var(--panel); border:1px solid var(--line);
+            border-radius:10px; padding:16px 18px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em;
+       color:var(--muted); margin:0 0 12px; }
+  textarea { width:100%; min-height:78px; resize:vertical; background:#0b0f14;
+             color:var(--text); border:1px solid var(--line); border-radius:8px;
+             padding:12px; font:inherit; }
+  textarea:focus { outline:none; border-color:var(--accent); }
+  .row { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .row label { color:var(--muted); display:flex; align-items:center; gap:6px; }
+  button { background:#21262d; color:var(--text); border:1px solid var(--line);
+           border-radius:7px; padding:7px 14px; font:inherit; cursor:pointer; }
+  button:hover { border-color:#8b949e; }
+  button.primary { background:#1f6feb; border-color:#1f6feb; }
+  button.primary:disabled { opacity:.45; cursor:default; }
+  button.ok { border-color:var(--ok); color:var(--ok); }
+  button.no { border-color:var(--bad); color:var(--bad); }
+  .muted { color:var(--muted); }
+  .steps { margin:10px 0 0; display:grid; gap:8px; }
+  .step { display:flex; gap:10px; align-items:flex-start; border-left:3px solid var(--line);
+          padding:4px 0 4px 10px; }
+  .step.done { border-color:var(--ok); } .step.failed { border-color:var(--bad); }
+  .step.running { border-color:var(--accent); }
+  .badge { font-size:11px; text-transform:uppercase; letter-spacing:.06em;
+           padding:1px 6px; border-radius:4px; background:#21262d; color:var(--muted); }
+  .answer { background:#0b0f14; border:1px solid var(--line); border-radius:8px;
+            padding:12px; white-space:pre-wrap; margin-top:10px; }
+  .hit { border-top:1px solid var(--line); padding:10px 0; }
+  .hit:first-child { border-top:none; }
+  .path { font:12px ui-monospace, Consolas, monospace; color:var(--accent); word-break:break-all; }
+  .card { border:1px solid var(--warn); border-radius:8px; padding:12px; margin-top:10px; }
+  ul.tasks { list-style:none; padding:0; margin:0; display:grid; gap:6px; }
+  ul.tasks li { display:flex; gap:10px; align-items:center; padding:6px 0;
+                border-bottom:1px solid var(--line); }
+  ul.tasks li:last-child { border-bottom:none; }
+  .clickable { cursor:pointer; }
+  .clickable:hover { color:var(--accent); }
+  #voicebar { margin-top:12px; padding-top:12px; border-top:1px solid var(--line); }
+  #voicebar input { width:90px; background:#0b0f14; color:var(--text);
+                    border:1px solid var(--line); border-radius:6px;
+                    padding:4px 8px; font:inherit; }
+  #voicebtn.live { border-color:var(--ok); color:var(--ok); }
+  #voicestate { font-size:12px; min-width:180px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="dot" id="ollama-dot" title="Ollama status"></div>
+  <h1>OmniPilot</h1>
+  <span class="muted" id="ollama-label">checking model server…</span>
+  <span class="grow"></span>
+  <span class="muted" id="clock"></span>
+</header>
+
+<main>
+  <section>
+    <h2>Tell the agent what to do</h2>
+    <textarea id="instruction" placeholder="e.g. Search my Documents for the Q3 invoice and summarise it&#10;or: Visit example.com and extract the page title&#10;or: Open Notepad and type a shopping list"></textarea>
+    <div class="row">
+      <button class="primary" id="run">Run task</button>
+      <label><input type="checkbox" id="live" /> Live desktop input</label>
+      <label><input type="checkbox" id="headed" /> Show browser</label>
+      <label><input type="checkbox" id="verify" checked /> Verify steps</label>
+      <span class="muted" id="hint">Ctrl+Enter to run</span>
+    </div>
+    <div class="row" id="voicebar">
+      <button id="voicebtn">🎙 Voice commands</button>
+      <label>wake word
+        <input id="wakeword" value="jarvis" spellcheck="false" />
+      </label>
+      <span class="muted" id="voicestate">off — say the wake word, then a command</span>
+    </div>
+    <div id="active"></div>
+  </section>
+
+  <section>
+    <h2>Find a document</h2>
+    <div class="row" style="margin-top:0">
+      <input id="docq" placeholder="invoice, contract, budget…"
+             style="flex:1;background:#0b0f14;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px 12px;font:inherit" />
+      <button id="docsearch">Search files</button>
+    </div>
+    <div id="dochits"></div>
+  </section>
+
+  <section id="approvals" style="display:none">
+    <h2>Waiting for your approval</h2>
+    <div id="approval-list"></div>
+  </section>
+
+  <section>
+    <h2>Recent tasks</h2>
+    <ul class="tasks" id="task-list"><li class="muted">No tasks yet.</li></ul>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let currentTask = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function stepHtml(s) {
+  const st = s.status || "pending";
+  const icon = {done:"✓", failed:"✕", running:"▶", skipped:"–", pending:"·"}[st] || "·";
+  let tail = "";
+  if (s.result && s.result.summary) tail = esc(s.result.summary);
+  if (s.error) tail = `<span style="color:var(--bad)">${esc(s.error)}</span>`;
+  return `<div class="step ${st}"><span class="badge">${esc(st)}</span>
+    <div><b>#${s.index}</b> <span class="muted">(${esc(s.surface)})</span>
+    ${esc(s.description)}${tail ? `<div class="muted">${tail}</div>` : ""}</div></div>`;
+}
+
+function renderTask(d, container) {
+  const rep = d.report || {};
+  const status = rep.status || d.status || "running";
+  const ok = rep.succeeded === true;
+  let html = `<div class="row"><b>${esc(d.task_id)}</b>
+    <span class="badge">${esc(status)}</span>
+    ${rep.summary ? `<span class="muted">${esc(rep.summary)}</span>` : ""}</div>`;
+  if (d.steps && d.steps.length) {
+    html += `<div class="steps">${d.steps.map(stepHtml).join("")}</div>`;
+  }
+  const ctx = d.context || {};
+  const answer = ctx.step0_value || ctx["step1_value"] ||
+                 (ctx.extracts && ctx.extracts.length ? ctx.extracts.map(e => e.value).join("\n") : "");
+  const results = ctx.search_results;
+  if (answer) html += `<div class="answer">${esc(answer)}</div>`;
+  if (results && results.length) {
+    html += `<div class="answer">${results.map(h =>
+      `<div class="hit"><b>${esc(h.name)}</b> <span class="muted">(${esc(h.matched)})</span>
+       <div class="path">${esc(h.path)}</div>
+       ${h.snippet ? `<div class="muted">${esc(h.snippet)}</div>` : ""}</div>`).join("")}</div>`;
+  }
+  if (rep.summary && ok === false) {
+    html += `<div class="answer" style="border-color:var(--bad)">${esc(rep.summary)}</div>`;
+  }
+  container.innerHTML = html;
+  container.dataset.task = d.task_id;
+}
+
+async function pollTask(id) {
+  for (let i = 0; i < 600; i++) {
+    let d;
+    try { d = await api(`/tasks/${id}`); } catch { return; }
+    if (currentTask === id) renderTask(d, $("active"));
+    const running = d.report ? false : (d.status === "running" || d.status === "ready" || d.status === "planning" || !d.report);
+    if (!running && d.report) { maybeSpeakReport(d); refreshTasks(); return; }
+    if (!running && d.status && ["completed","failed","cancelled"].includes(d.status)) {
+      refreshTasks(); return;
+    }
+    await new Promise(r => setTimeout(r, 800));
+  }
+}
+
+async function startTask() {
+  const instruction = $("instruction").value.trim();
+  if (!instruction) return;
+  $("run").disabled = true;
+  $("active").innerHTML = `<p class="muted">Planning…</p>`;
+  try {
+    const r = await api("/tasks", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        instruction,
+        live: $("live").checked,
+        headed: $("headed").checked,
+        verify: $("verify").checked,
+        max_steps: 25, max_retries: 2,
+      }),
+    });
+    currentTask = r.task_id;
+    pollTask(r.task_id);
+  } catch (e) {
+    $("active").innerHTML = `<div class="answer" style="border-color:var(--bad)">Could not start: ${esc(e.message)}</div>`;
+  } finally {
+    $("run").disabled = false;
+  }
+}
+
+async function refreshTasks() {
+  try {
+    const d = await api("/tasks?limit=12");
+    if (!d.tasks || !d.tasks.length) {
+      $("task-list").innerHTML = '<li class="muted">No tasks yet.</li>';
+      return;
+    }
+    $("task-list").innerHTML = d.tasks.map(t => `
+      <li><span class="dot ${t.status === "completed" ? "ok" : (t.status === "failed" ? "bad" : "")}"></span>
+        <span class="clickable grow" data-task="${esc(t.task_id)}">${esc(t.instruction || t.task_id)}</span>
+        <span class="badge">${esc(t.status)}</span>
+        <button class="ok" data-open="${esc(t.task_id)}">View</button></li>`).join("");
+  } catch { /* control plane busy */ }
+}
+
+async function refreshApprovals() {
+  try {
+    const d = await api("/pending");
+    const list = d.pending || [];
+    $("approvals").style.display = list.length ? "block" : "none";
+    $("approval-list").innerHTML = list.map(q => `
+      <div class="card">
+        <div><b>${esc(q.task_id)}</b> — step #${q.step_index} (${esc(q.step_surface)})</div>
+        <div class="muted">${esc(q.step_description)}</div>
+        <div class="muted">${esc(q.reason)}</div>
+        <div class="row">
+          <button class="ok" data-approve="${esc(q.task_id)}">Approve</button>
+          <button class="no" data-decline="${esc(q.task_id)}">Decline</button>
+        </div>
+      </div>`).join("");
+  } catch { /* ignore */ }
+}
+
+async function refreshStatus() {
+  try {
+    const s = await api("/status");
+    $("ollama-dot").className = "dot " + (s.ollama ? "ok" : "bad");
+    $("ollama-label").textContent = s.ollama
+      ? `model server ready${s.text_model ? " · " + s.text_model : ""}`
+      : "starting model server…";
+  } catch {
+    $("ollama-dot").className = "dot bad";
+    $("ollama-label").textContent = "control plane unreachable";
+  }
+}
+
+async function searchDocs() {
+  const q = $("docq").value.trim();
+  if (!q) return;
+  $("dochits").innerHTML = '<p class="muted">Searching…</p>';
+  try {
+    const d = await api(`/documents/search?q=${encodeURIComponent(q)}&limit=8`);
+    if (!d.hits.length) {
+      $("dochits").innerHTML = '<p class="muted">No matching documents.</p>';
+      return;
+    }
+    $("dochits").innerHTML = d.hits.map(h => `
+      <div class="hit"><b>${esc(h.name)}</b> <span class="muted">(${esc(h.matched)})</span>
+      <div class="path">${esc(h.path)}</div>
+      ${h.snippet ? `<div class="muted">${esc(h.snippet)}</div>` : ""}</div>`).join("");
+  } catch (e) {
+    $("dochits").innerHTML = `<p style="color:var(--bad)">${esc(e.message)}</p>`;
+  }
+}
+
+document.addEventListener("click", async (ev) => {
+  const t = ev.target.closest("button");
+  if (!t) return;
+  if (t.dataset.approve) {
+    await api(`/tasks/${t.dataset.approve}/approve`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({approved: true, note: "console"}),
+    }).catch(() => {});
+    refreshApprovals();
+  } else if (t.dataset.decline) {
+    await api(`/tasks/${t.dataset.decline}/decline`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({approved: false, note: "console"}),
+    }).catch(() => {});
+    refreshApprovals();
+  } else if (t.dataset.open) {
+    const d = await api(`/tasks/${t.dataset.open}`).catch(() => null);
+    if (d) renderTask(d, $("active"));
+  }
+});
+
+// ---- voice: Web Speech API in, speechSynthesis out ------------------------
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+let voiceOn = false;
+let awakeUntil = 0;
+
+function speak(text) {
+  if (!text || !("speechSynthesis" in window)) return;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(String(text).replace(/[*_`#>]+/g, ""));
+    u.rate = 1.02;
+    speechSynthesis.speak(u);
+  } catch { /* no voices */ }
+}
+
+function maybeSpeakReport(d) {
+  if (!voiceOn) return;
+  const rep = d.report || {};
+  if (rep.summary) speak(rep.summary);
+}
+
+function updateVoiceUI() {
+  $("voicebtn").classList.toggle("live", voiceOn);
+  $("voicebtn").textContent = voiceOn ? "🎙 Listening…" : "🎙 Voice commands";
+  if (!voiceOn) $("voicestate").textContent = "off — say the wake word, then a command";
+}
+
+function handleVoice(text) {
+  const wake = ($("wakeword").value || "jarvis").toLowerCase().trim();
+  let cmd = text.trim();
+  if (!cmd) return;
+  if (wake) {
+    const low = cmd.toLowerCase();
+    const idx = low.indexOf(wake);
+    if (idx >= 0) {
+      cmd = cmd.slice(idx + wake.length).replace(/^[\s,.:;!?]+/, "");
+      awakeUntil = Date.now() + 10000;
+    } else if (Date.now() > awakeUntil) {
+      return;                       // not addressed to the assistant
+    }
+  }
+  if (!cmd) { speak("Yes?"); return; }
+  sendVoice(cmd);
+}
+
+async function sendVoice(cmd) {
+  $("voicestate").textContent = `“${cmd}”`;
+  try {
+    const r = await api("/assistant", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        text: cmd, live: $("live").checked, headed: $("headed").checked,
+        verify: $("verify").checked,
+      }),
+    });
+    if (r.reply) speak(r.reply);
+    if (r.task_id) { currentTask = r.task_id; pollTask(r.task_id); }
+  } catch (e) {
+    speak("I couldn't reach the control plane.");
+  }
+}
+
+async function startVoice() {
+  if (!SpeechRec) {
+    $("voicestate").textContent = "this browser has no speech recognition — use Chrome or Edge";
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach(t => t.stop());   // permission gesture only
+  } catch {
+    $("voicestate").textContent = "microphone permission was denied";
+    return;
+  }
+  rec = new SpeechRec();
+  rec.lang = "en-US";
+  rec.continuous = true;
+  rec.interimResults = false;
+  rec.onstart = () => {
+    voiceOn = true;
+    $("voicestate").textContent = "listening — say the wake word, then a command";
+    updateVoiceUI();
+  };
+  rec.onend = () => {
+    if (voiceOn) { try { rec.start(); } catch { /* already restarting */ } }
+    else updateVoiceUI();
+  };
+  rec.onerror = (e) => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+      voiceOn = false;
+      $("voicestate").textContent = "microphone blocked by the browser";
+      updateVoiceUI();
+    } else if (e.error === "no-speech") {
+      /* normal between phrases */
+    } else {
+      $("voicestate").textContent = `speech error: ${e.error}`;
+    }
+  };
+  rec.onresult = (e) => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (e.results[i].isFinal) handleVoice(e.results[i][0].transcript);
+    }
+  };
+  try { rec.start(); } catch (err) { $("voicestate").textContent = `could not start: ${err.message}`; }
+}
+
+function stopVoice() {
+  voiceOn = false;
+  if (rec) { try { rec.stop(); } catch { /* ignore */ } }
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+  updateVoiceUI();
+}
+
+$("voicebtn").onclick = () => { if (voiceOn) stopVoice(); else startVoice(); };
+$("wakeword").addEventListener("change", () => {
+  localStorage.setItem("omnipilot-wake", $("wakeword").value.trim() || "jarvis");
+});
+$("wakeword").value = localStorage.getItem("omnipilot-wake") || "jarvis";
+if (!SpeechRec) {
+  $("voicestate").textContent = "voice input needs Chrome or Edge";
+}
+
+$("run").onclick = startTask;
+$("docsearch").onclick = searchDocs;
+$("docq").addEventListener("keydown", (e) => { if (e.key === "Enter") searchDocs(); });
+$("instruction").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) startTask();
+});
+$("clock").textContent = new Date().toLocaleTimeString();
+
+refreshStatus();
+refreshTasks();
+refreshApprovals();
+setInterval(refreshApprovals, 2000);
+setInterval(refreshStatus, 15000);
+setInterval(refreshTasks, 6000);
+</script>
+</body>
+</html>

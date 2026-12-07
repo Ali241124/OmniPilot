@@ -53,6 +53,10 @@ _LIVE_INPUT_RE = re.compile(
     r"\b(live|real)\s+(desktop\s+)?(input|mouse|keyboard|click|type|typing)\b",
     re.I)
 
+# Ordinary launches don't touch the mouse/keyboard, so they stay unattended
+# even in a live run (only real input actions need a human).
+_ROUTINE_DESKTOP_RE = re.compile(r"^\s*(?:please\s+)?(?:open|launch|start)\b", re.I)
+
 _LEVELS = {DENY: "deny", ASK: "sensitive", ALLOW: "routine"}
 
 
@@ -99,6 +103,8 @@ class SafetyPolicy:
 
         # 2. live desktop input — gated by the run's --live flag
         if step.surface == "desktop" and self.live:
+            if _ROUTINE_DESKTOP_RE.search(text):
+                return ActionVerdict(ALLOW, "routine app launch", _LEVELS[ALLOW])
             return ActionVerdict(
                 ASK, "live desktop input — the agent will drive your "
                      "real mouse and keyboard", _LEVELS[ASK])

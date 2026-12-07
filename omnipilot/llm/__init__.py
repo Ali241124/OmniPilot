@@ -29,8 +29,13 @@ class LLMError(RuntimeError):
 @dataclass
 class LLMConfig:
     base_url: str = DEFAULT_BASE_URL
-    text_model: str = "qwen2.5:7b"
-    vision_model: str = "qwen2.5vl:7b"
+    # Ultra-light, CPU-friendly defaults (~1 GB text + ~1.7 GB vision):
+    # qwen2.5:1.5b plans fast even with no GPU, and the planner prompt
+    # includes a worked example so it stays reliable at this size.
+    # Override in config/llm.json (text_model/vision_model) for heavier,
+    # more accurate models (llama3.2:3b, qwen2.5:7b, qwen2.5vl:3b/7b).
+    text_model: str = "qwen2.5:1.5b"
+    vision_model: str = "moondream"
     timeout: int = 180
     temperature: float = 0.0   # 0 for deterministic tool/JSON output
     max_retries: int = 2

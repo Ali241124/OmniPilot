@@ -24,6 +24,7 @@ gracefully so the loop stops instead of guessing.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -70,25 +71,64 @@ Context so far: {context}
 {fix}
 
 Reply with EXACTLY one JSON object and nothing else:
+  {{"op": "open_app", "name": "Chrome"}}
+  {{"op": "open_url", "url": "https://example.com"}}
+  {{"op": "open_path", "path": "Documents"}}
+  {{"op": "run_command", "command": "python --version", "timeout": 30}}
   {{"op": "type", "text": "..."}}
   {{"op": "press", "key": "enter"}}
   {{"op": "hotkey", "keys": ["ctrl", "c"]}}
+  {{"op": "keys", "sequence": [["ctrl", "k"], ["f"]]}}
   {{"op": "scroll", "amount": -3}}
   {{"op": "click", "target": "short description of what to click"}}
   {{"op": "done", "summary": "..."}}
+
+Rules:
+- To launch an app you use open_app; never open an app that is already open.
+- To CONTROL a running app (close its folder, new tab, save, focus) use
+  hotkey / keys / press. The machine is Windows: VS Code "close folder" is
+  Ctrl+K then F, so use {{"op": "keys", "sequence": [["ctrl", "k"], ["f"]]}}.
+- Use run_command when the step asks to run a terminal command; put the
+  command exactly as the step words it (e.g. "python --version").
 """
 
 _FILE_SCHEMA = """\
-You perform file operations relative to the project root via JSON actions.
+You work with files and documents on the user's computer via JSON actions.
 STEP TO COMPLETE: {step}
 Context so far: {context}
 {fix}
 
 Reply with EXACTLY one JSON object and nothing else:
+  {{"op": "search", "query": "Q3 invoice", "kind": "content|name", "root": "optional folder like Documents", "limit": 5}}
+  {{"op": "read_file", "path": "Documents/report.docx"}}
   {{"op": "write_file", "path": "output/notes.txt", "content": "..."}}
-  {{"op": "read_file", "path": "output/notes.txt"}}
+  {{"op": "list_dir", "path": "Documents"}}
+  {{"op": "done", "summary": "..."}}
+Use `search` to FIND a document by name or by words inside it; the results
+(real paths + snippets) are returned to you and saved for the next step.
+`query` must be the ACTUAL words or file name from the step — never the
+example text. Paths are relative to the project root unless absolute; the
+user's home folder (Documents, Desktop, Downloads, OneDrive) may be read.
+"""
+
+_EXCEL_SCHEMA = """\
+You read and write spreadsheets (.xlsx/.csv) via JSON actions.
+STEP TO COMPLETE: {step}
+Context so far: {context}
+{fix}
+
+Reply with EXACTLY one JSON object and nothing else:
+  {{"op": "write_rows", "path": "output/data.xlsx", "rows": [["Name", "Age"], ["Ann", 30]], "sheet": "Sheet1"}}
+  {{"op": "read", "path": "output/data.xlsx"}}
   {{"op": "done", "summary": "..."}}
 """
+
+
+# Steps tagged `unknown` are rescued from their wording at dispatch time.
+from omnipilot.agents.planner import (  # noqa: E402
+    infer_surface, looks_like_app_control, looks_like_app_open,
+    looks_like_shell_command,
+)
 
 _MCP_SCHEMA = """\
 You call tools on configured MCP (Model Context Protocol) servers.
@@ -140,16 +180,39 @@ class SurfaceDispatcher:
 
     # ---- public ---------------------------------------------------------
     def dispatch(self, step: TaskStep, task: Task) -> StepReport:
+        surface = step.surface
+        # "open Chrome" is an app launch, not browser navigation — small
+        # models sometimes tag it `browser`.
+        if surface == "browser" and looks_like_app_open(step.description):
+            surface = "desktop"
+            step.surface = surface
+        # "close the open folder in VS Code" tagged `file` is desktop work —
+        # a disk search would be nonsense and would report a false success.
+        if surface in ("browser", "file") and looks_like_app_control(step.description):
+            surface = "desktop"
+            step.surface = surface
+        if surface in ("browser", "file") and looks_like_shell_command(step.description):
+            surface = "desktop"
+            step.surface = surface
+        if surface in ("unknown", "", None):
+            surface = infer_surface(step.description, task.instruction)
+            if surface in ("unknown", "", None):
+                return StepReport(
+                    False,
+                    "surface 'unknown' is not implemented: could not tell "
+                    "which tool surface this step needs "
+                    "(browser/desktop/file/excel/mcp) — rephrase the task "
+                    "more concretely")
+            step.surface = surface
         handler = {
             "browser": self._run_browser,
             "desktop": self._run_desktop,
             "file": self._run_file,
+            "excel": self._run_excel,
             "mcp": self._run_mcp,
-        }.get(step.surface)
+        }.get(surface)
         if handler is None:
-            return StepReport(False,
-                              f"surface {step.surface!r} is not implemented yet "
-                              "(browser/desktop/file/mcp are; excel comes later)")
+            return StepReport(False, f"surface {surface!r} is not implemented")
         return handler(step, task)
 
     def _fix_hint(self, step: TaskStep, task: Task) -> str:
@@ -184,7 +247,11 @@ class SurfaceDispatcher:
             ev.update(
                 last_write=str((task.context.get("last_write") or {}).get("path", "")),
                 extracts=task.context.get("extracts", [])[-5:],
+                last_read=str((task.context.get("last_read") or {}).get("path", "")),
+                search_results=task.context.get("search_results", [])[:5],
             )
+        elif step.surface == "excel":
+            ev.update(last_excel=task.context.get("last_excel"))
         elif step.surface == "mcp":
             ev.update(last_mcp=task.context.get("last_mcp"))
         ev["claimed"] = step.error or (step.result or {}).get("summary") or \
@@ -267,6 +334,17 @@ class SurfaceDispatcher:
 
     # ---- desktop --------------------------------------------------------
     def _run_desktop(self, step: TaskStep, task: Task) -> StepReport:
+        # Launching an app is deterministic — don't spend an LLM call (and
+        # risk a wrong action) on a step that only says "open <app>".
+        if looks_like_app_open(step.description):
+            from omnipilot.tools import apps
+            name = apps.extract_app_name(step.description)
+            if name:
+                result = apps.launch(name)
+                if result.ok:
+                    task.context["last_launch"] = result.detail
+                    return StepReport(True, result.detail, result.to_dict())
+
         d = self._get_desktop()
         context = json.dumps(task.context, default=str)[:500]
         fix = self._fix_hint(step, task)
@@ -276,6 +354,20 @@ class SurfaceDispatcher:
         if action is None:
             return StepReport(False, "desktop: LLM returned no JSON action")
         op = action.get("op")
+
+        # Launching apps/folders/sites goes through the OS, not the mouse,
+        # so it works even when live input is off.
+        if op in ("open_app", "launch_app", "open_path", "open_url"):
+            from omnipilot.tools import apps
+            if op == "open_url":
+                result = apps.open_url(action.get("url") or action.get("name") or "")
+            elif op == "open_path":
+                result = apps.open_path(action.get("path") or action.get("name") or "")
+            else:
+                result = apps.launch(action.get("name") or action.get("path") or "")
+            if result.ok:
+                task.context["last_launch"] = result.detail
+            return StepReport(result.ok, result.detail, result.to_dict())
 
         if op == "type":
             ok = d.type_text(action.get("text", ""))
@@ -293,6 +385,47 @@ class SurfaceDispatcher:
             return StepReport(ok, f"scrolled {action.get('amount')}")
         if op == "click":
             return self._vision_click(d, step, task, action.get("target", ""))
+
+        if op in ("run_command", "run", "shell", "exec", "command"):
+            from omnipilot.tools import shell
+            cmd = str(action.get("command") or action.get("cmd") or "").strip()
+            if not cmd:
+                return StepReport(False, "run_command: no command given")
+            res = shell.run(cmd, timeout=action.get("timeout") or 60)
+            task.context["last_command"] = res.to_dict()
+            detail = f"`{cmd}` → {res.detail}" if res.ok else \
+                f"`{cmd}` failed: {res.detail}"
+            return StepReport(res.ok, detail, res.to_dict())
+
+        if op in ("keys", "sequence"):
+            seq = action.get("sequence") or action.get("keys") or []
+            if isinstance(seq, (str, int)):
+                seq = [seq]
+            done = []
+            for combo in seq:
+                if isinstance(combo, (list, tuple)):
+                    combo = [str(k) for k in combo]
+                    if not combo:
+                        continue
+                    if len(combo) == 1:
+                        ok = d.press(combo[0])
+                        done.append(combo[0])
+                    else:
+                        ok = d.hotkey(*combo)
+                        done.append("+".join(combo))
+                else:
+                    key = str(combo).strip()
+                    if not key:
+                        continue
+                    ok = d.press(key)
+                    done.append(key)
+                if not ok:
+                    return StepReport(False, f"key sequence failed at {done[-1]}")
+            if not done:
+                return StepReport(False, "keys: empty sequence")
+            return StepReport(True, f"pressed {' then '.join(done)}",
+                              {"sequence": done})
+
         if op == "done":
             return StepReport(True, str(action.get("summary", "done")))
         return StepReport(False, f"unknown desktop op {op!r}")
@@ -329,8 +462,63 @@ class SurfaceDispatcher:
             return 1920, 1080
 
     # ---- file -----------------------------------------------------------
+    _FILE_QUERY_PLACEHOLDERS = {
+        "words or a file name", "words or file name", "a file name",
+        "query", "your query", "...", "the query",
+    }
+
+    def _context_search_report(self, step: TaskStep,
+                               task: Task) -> Optional[StepReport]:
+        """A follow-up step (list / report / summarise the matches) can be
+        answered from the search already done instead of searching again."""
+        hits = task.context.get("search_results") or []
+        if not hits:
+            return None
+        desc = step.description.lower()
+        if not any(w in desc for w in ("list", "show", "report", "matching",
+                                       "found", "result", "which", "tell me")):
+            return None
+        lines = []
+        for i, h in enumerate(hits, 1):
+            lines.append(f"{i}. {h.get('name')}  ({h.get('matched')})")
+            lines.append(f"   {h.get('path')}")
+            if h.get("snippet"):
+                lines.append(f"   … {h['snippet']}")
+        summary = "\n".join(lines)
+        return StepReport(True,
+                          f"listed {len(hits)} matching document(s)",
+                          {"results": hits, "summary": summary[:1_500]})
+
+    @classmethod
+    def _clean_search_query(cls, raw, step: TaskStep,
+                            instruction: str = "") -> str:
+        q = str(raw or "").strip().strip("'\"")
+        if not q or q.lower() in cls._FILE_QUERY_PLACEHOLDERS:
+            q = step.description
+        # A small model may echo an example query from the schema
+        # ("Q3 invoice") that has nothing to do with this task.
+        q_words = set(re.findall(r"[\w']+", q.lower()))
+        hay = f"{step.description} {instruction}".lower()
+        if q_words and len(q_words) <= 5 and not any(w in hay for w in q_words):
+            q = step.description
+        # "search my documents for X" / "find files mentioning X" -> X
+        q = re.sub(r"^\W*(?:please\s+)?(?:search|find|look for|locate)\s+", "",
+                   q, flags=re.I)
+        q = re.sub(r"^(?:my\s+|the\s+)?(?:documents?|files?|folders?|"
+                   r"project\s+folder|downloads?)\s*(?:folder\s*)?(?:for|"
+                   r"mentioning|containing|about)?\s*", "", q, flags=re.I)
+        q = re.sub(r"\s+(?:and|then)\s+(?:list|show|report|summari[sz]e|"
+                   r"tell me).*$", "", q, flags=re.I)
+        return q.strip("'\". ") or step.description
+
     def _run_file(self, step: TaskStep, task: Task) -> StepReport:
-        context = json.dumps(task.context, default=str)[:500]
+        from omnipilot.tools import documents
+
+        shortcut = self._context_search_report(step, task)
+        if shortcut is not None:
+            return shortcut
+
+        context = json.dumps(task.context, default=str)[:1_500]
         fix = self._fix_hint(step, task)
         action = self._compile(self.llm, _FILE_SCHEMA.format(
             step=step.description, context=context,
@@ -338,6 +526,62 @@ class SurfaceDispatcher:
         if action is None:
             return StepReport(False, "file: LLM returned no JSON action")
         op = action.get("op")
+
+        if op in ("search", "find_document", "find_file"):
+            query = self._clean_search_query(
+                action.get("query") or action.get("info"), step,
+                task.instruction)
+            name_only = str(action.get("kind", "")).lower() in ("name", "filename")
+            try:
+                limit = max(1, min(int(action.get("limit") or 5), 20))
+            except (TypeError, ValueError):
+                limit = 5
+            try:
+                roots = documents.search_roots_for(action.get("root"))
+            except ValueError:
+                # The model guessed a folder that does not exist — search
+                # the usual document folders instead of failing the step.
+                roots = None
+            hits = documents.search_documents(query, roots=roots,
+                                              name_only=name_only, limit=limit)
+            payload = [h.to_dict() for h in hits]
+            task.context["search_results"] = payload
+            if not hits:
+                return StepReport(False, f"no documents matched {query!r}")
+            summary = documents.format_hits(hits)
+            return StepReport(True,
+                              f"found {len(hits)} document(s) for {query!r}",
+                              {"query": query, "results": payload,
+                               "summary": summary[:1_500]})
+
+        if op in ("read_file", "read_document"):
+            try:
+                p = documents.resolve_path(action.get("path", ""))
+            except ValueError as exc:
+                return StepReport(False, str(exc))
+            if not p.exists():
+                return StepReport(False, f"file not found: {p}")
+            if p.is_dir():
+                return StepReport(False, f"{p} is a folder — use list_dir")
+            text = documents.extract_text(p, 6_000)
+            if not text:
+                return StepReport(False,
+                                  f"could not extract text from {p} "
+                                  "(unsupported or empty file)")
+            task.context["last_read"] = {"path": str(p), "chars": len(text)}
+            return StepReport(True, f"read {p}",
+                              {"path": str(p), "content": text})
+
+        if op == "list_dir":
+            try:
+                entries = documents.list_dir(action.get("path") or ".")
+            except ValueError as exc:
+                return StepReport(False, str(exc))
+            lines = [f"{'dir ' if e['is_dir'] else 'file'} {e['name']}"
+                     for e in entries]
+            return StepReport(True, f"listed {len(entries)} entries",
+                              {"path": action.get("path") or ".",
+                               "entries": entries})
 
         if op == "write_file":
             try:
@@ -349,18 +593,71 @@ class SurfaceDispatcher:
             task.context["last_write"] = {"path": str(p),
                                           "chars": len(action.get("content", ""))}
             return StepReport(True, f"wrote {p}", {"path": str(p)})
-        if op == "read_file":
+        if op == "done":
+            return StepReport(True, str(action.get("summary", "done")))
+        return StepReport(False, f"unknown file op {op!r}")
+
+    # ---- excel ----------------------------------------------------------
+    def _run_excel(self, step: TaskStep, task: Task) -> StepReport:
+        context = json.dumps(task.context, default=str)[:800]
+        fix = self._fix_hint(step, task)
+        action = self._compile(self.llm, _EXCEL_SCHEMA.format(
+            step=step.description, context=context,
+            fix=f"PREVIOUS ATTEMPT FAILED — correction to apply: {fix}" if fix else ""))
+        if action is None:
+            return StepReport(False, "excel: LLM returned no JSON action")
+        op = action.get("op")
+
+        if op == "write_rows":
+            try:
+                p = self._safe_path(action.get("path", ""))
+            except ValueError as exc:
+                return StepReport(False, str(exc))
+            rows = action.get("rows") or []
+            if not isinstance(rows, list) or not rows:
+                return StepReport(False, "excel: 'rows' must be a non-empty list")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if p.suffix.lower() == ".csv":
+                    import csv
+                    with p.open("w", newline="", encoding="utf-8") as fh:
+                        csv.writer(fh).writerows(rows)
+                else:
+                    from openpyxl import Workbook
+                    wb = Workbook()
+                    ws = wb.active
+                    ws.title = str(action.get("sheet") or "Sheet1")[:31]
+                    for row in rows:
+                        if isinstance(row, (list, tuple)):
+                            ws.append(list(row))
+                        else:
+                            ws.append([row])
+                    wb.save(p)
+            except Exception as exc:
+                return StepReport(False, f"excel write failed: {exc}")
+            task.context["last_excel"] = {"path": str(p), "rows": len(rows)}
+            return StepReport(True, f"wrote {len(rows)} rows to {p}",
+                              {"path": str(p), "rows": len(rows)})
+
+        if op == "read":
             try:
                 p = self._safe_path(action.get("path", ""))
             except ValueError as exc:
                 return StepReport(False, str(exc))
             if not p.exists():
-                return StepReport(False, f"file not found: {p}")
-            return StepReport(True, f"read {p}", {"path": str(p),
-                                                   "content": p.read_text(encoding="utf-8")[:4000]})
+                return StepReport(False, f"spreadsheet not found: {p}")
+            from omnipilot.tools import documents
+            text = documents.extract_text(p, 6_000)
+            if not text:
+                return StepReport(False, f"could not read spreadsheet {p}")
+            task.context["last_excel"] = {"path": str(p),
+                                          "chars": len(text)}
+            return StepReport(True, f"read {p}",
+                              {"path": str(p), "content": text})
+
         if op == "done":
             return StepReport(True, str(action.get("summary", "done")))
-        return StepReport(False, f"unknown file op {op!r}")
+        return StepReport(False, f"unknown excel op {op!r}")
 
     @staticmethod
     def _safe_path(rel: str) -> Path:

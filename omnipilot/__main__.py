@@ -8,6 +8,12 @@ Usage:
   python -m omnipilot describe <screenshot> [hint]
   python -m omnipilot locate <screenshot> "element to find"
   python -m omnipilot run "..." [--live] [--hitl | --auto-approve]
+  python -m omnipilot find "invoice"     # search your documents (name + content)
+  python -m omnipilot daemon             # background agent + browser console
+  python -m omnipilot daemon --voice     # JARVIS-style always-listening agent
+  python -m omnipilot voice              # talk to the agent in this terminal
+  python -m omnipilot apps open chrome   # launch any app by name
+  python -m omnipilot install-autostart  # start automatically at login
   python -m omnipilot ui [--port 8377]   # Phase-8 control plane + approvals UI
 """
 from __future__ import annotations
@@ -16,12 +22,71 @@ import argparse
 import json
 import sys
 
-from omnipilot.llm import OllamaClient, LLMError
-from omnipilot.agents.planner import Planner
-from omnipilot.agents.vision import VisionAgent
-from omnipilot.tools.screenshots import capture
-from omnipilot.tools.desktop import DesktopController
-from omnipilot.state.task_state import Task, load_task, STATE_DIR
+from omnipilot.state.task_state import STATE_DIR
+
+
+class _LazyLLM:
+    """OllamaClient, imported on first use.
+
+    `daemon` is the login path, so it must not pay for the planner,
+    vision or desktop stacks on the way to binding its port; those are
+    imported inside the branches that actually use them. Annotations
+    below stay strings thanks to `from __future__ import annotations`.
+    """
+
+    def __init__(self) -> None:
+        self._client = None
+
+    def __getattr__(self, name: str):
+        if self._client is None:
+            from omnipilot.llm import OllamaClient
+            self._client = OllamaClient()
+        return getattr(self._client, name)
+
+
+def _installed_models(llm) -> list[str] | None:
+    """Names Ollama has pulled, or None when the server cannot be queried."""
+    try:
+        import requests
+        r = requests.get(f"{llm.cfg.base_url}/api/tags", timeout=5)
+        if r.status_code != 200:
+            return None
+        return [m.get("name", "") for m in r.json().get("models", [])]
+    except Exception:
+        return None
+
+
+def _missing_models(llm, installed: list[str] | None) -> list[str]:
+    names = set(installed or [])
+    bases = {n.split(":")[0] for n in names}
+    missing = []
+    for model in (llm.cfg.text_model, llm.cfg.vision_model):
+        if (model in names or f"{model}:latest" in names
+                or model.split(":")[0] in bases):
+            continue
+        missing.append(model)
+    return missing
+
+
+def _ensure_llm(llm) -> bool:
+    """Make sure Ollama answers, starting it if needed.
+
+    The old flow told the user to run `ollama serve` themselves; at login
+    they are not at a terminal, so a stopped or wedged server has to be
+    brought back here.
+    """
+    if llm.check_health():
+        return True
+    if sys.stderr is not None:
+        print("Ollama is not answering — starting it…", file=sys.stderr)
+    from omnipilot.daemon import ensure_ollama
+    detail = ensure_ollama()
+    if llm.check_health():
+        return True
+    if sys.stderr is not None:
+        print(f"ERROR: could not start Ollama ({detail}). "
+              "Install it from https://ollama.com/download", file=sys.stderr)
+    return False
 
 
 def _print_plan(task: Task) -> None:
@@ -38,6 +103,16 @@ def _print_plan(task: Task) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # pythonw.exe (autostart) starts with stdout/stderr = None: give them a
+    # log file so nothing crashes while printing a plan.
+    if sys.stdout is None or sys.stderr is None:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        handle = open(STATE_DIR / "agent.log", "a", encoding="utf-8",
+                      errors="replace")
+        if sys.stdout is None:
+            sys.stdout = handle
+        if sys.stderr is None:
+            sys.stderr = handle
     # Windows consoles default to cp1252; LLM output can contain arbitrary
     # unicode — never let an encoding error kill a run.
     for stream in (sys.stdout, sys.stderr):
@@ -122,30 +197,194 @@ def main(argv: list[str] | None = None) -> int:
     su.add_argument("--host", default="127.0.0.1")
     su.add_argument("--port", type=int, default=8377)
 
+    # ---- document search, background daemon, login autostart ------------
+    sfind = sub.add_parser("find", help="Search your documents by name or content")
+    sfind.add_argument("query")
+    sfind.add_argument("--root", action="append", default=[],
+                       help="folder to search (repeatable; default: Documents/Desktop/Downloads)")
+    sfind.add_argument("--name", action="store_true", help="match file names only")
+    sfind.add_argument("--limit", type=int, default=10)
+    sfind.add_argument("--content", action="store_true",
+                       help="print the extracted text of the first hit")
+
+    sdm = sub.add_parser("daemon", help="Run the background agent and open its console")
+    sdm.add_argument("--host", default="127.0.0.1")
+    sdm.add_argument("--port", type=int, default=8377)
+    sdm.add_argument("--no-open", action="store_true",
+                     help="do not open the console in the browser")
+    sdm.add_argument("--voice", action="store_true",
+                     help="also listen for spoken commands (offline SAPI)")
+    sdm.add_argument("--voice-live", action="store_true",
+                     help="allow spoken commands to drive real mouse/keyboard")
+    sdm.add_argument("--wake", default="jarvis",
+                     help="wake word for spoken commands (default: jarvis)")
+
+    svoice = sub.add_parser("voice", help="Talk to the agent (offline speech in/out)")
+    svoice.add_argument("--wake", default="jarvis",
+                        help="wake word that must precede a command")
+    svoice.add_argument("--no-wake", action="store_true",
+                        help="listen for commands without a wake word")
+    svoice.add_argument("--live", action="store_true",
+                        help="allow desktop steps to drive real input")
+    svoice.add_argument("--auto-approve", action="store_true")
+    svoice.add_argument("--check", action="store_true",
+                        help="report speech availability and exit")
+
+    sapp = sub.add_parser("apps", help="Find and launch applications by name")
+    sapp.add_argument("action", choices=["list", "find", "open"])
+    sapp.add_argument("query", nargs="?", default="")
+    sapp.add_argument("--dry-run", action="store_true",
+                      help="resolve without launching")
+
+    sai = sub.add_parser("install-autostart",
+                         help="Start OmniPilot automatically at login and greet you with a task question")
+    sai.add_argument("--voice", dest="voice", action="store_true", default=True,
+                     help="start the spoken assistant at login (default: on)")
+    sai.add_argument("--no-voice", dest="voice", action="store_false",
+                     help="start only the console, without the microphone")
+    sai.add_argument("--voice-live", action="store_true",
+                     help="let spoken tasks drive real mouse/keyboard input "
+                          "(default: keystrokes stay a dry run)")
+    sub.add_parser("uninstall-autostart", help="Stop starting OmniPilot at login")
+    sub.add_parser("autostart-status", help="Show whether login autostart is installed")
+
     args = p.parse_args(argv)
-    llm = OllamaClient()
+    llm = _LazyLLM()
 
     if args.cmd == "health":
-        ok = llm.check_health()
+        ok = _ensure_llm(llm)
         print(f"Ollama @ {llm.cfg.base_url}: {'OK' if ok else 'UNREACHABLE'}")
         print(f"text model   : {llm.cfg.text_model}")
         print(f"vision model : {llm.cfg.vision_model}")
+        if ok:
+            installed = _installed_models(llm)
+            missing = _missing_models(llm, installed)
+            if missing:
+                print(f"missing      : {', '.join(missing)}")
+                for m in missing:
+                    print(f"               ollama pull {m}")
+            else:
+                print("models       : all configured models are installed")
         return 0 if ok else 1
 
+    if args.cmd == "find":
+        from omnipilot.tools import documents
+        roots = None
+        if args.root:
+            try:
+                roots = [str(documents.resolve_path(r)) for r in args.root]
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+        hits = documents.search_documents(args.query, roots=roots,
+                                          name_only=args.name,
+                                          limit=max(1, args.limit))
+        print(documents.format_hits(hits))
+        if args.content and hits:
+            print(f"\n--- {hits[0].path} ---")
+            print(documents.extract_text(hits[0].path, 6_000))
+        return 0 if hits else 1
+
+    if args.cmd == "daemon":
+        from omnipilot.daemon import run_daemon
+        return run_daemon(host=args.host, port=args.port,
+                          open_browser=not args.no_open,
+                          voice=args.voice, voice_live=args.voice_live,
+                          wake_word=args.wake)
+
+    if args.cmd == "apps":
+        from omnipilot.tools import apps
+        if args.action == "list":
+            entries = apps.installed_apps(refresh=True)
+            for entry in entries[:100]:
+                print(f"{entry.name}\t{entry.path}")
+            print(f"\n{len(entries)} apps indexed from the Start Menu")
+            return 0
+        if args.action == "find":
+            hits = apps.find_app(args.query)
+            if not hits:
+                print(f"No app matched {args.query!r}")
+                return 1
+            for hit in hits:
+                print(f"{hit.name}  ->  {hit.path}")
+            return 0
+        result = apps.launch(args.query, dry_run=args.dry_run)
+        print(result.detail)
+        return 0 if result.ok else 1
+
+    if args.cmd == "voice":
+        from omnipilot import voice
+        if args.check:
+            info = voice.check()
+            print(json.dumps(info, indent=2))
+            return 0 if info.get("ok") else 1
+
+        def _agent(instruction: str) -> str:
+            from omnipilot.execution import RunOptions, run_task
+            from omnipilot.hitl import AutoGate
+            options = RunOptions(live=args.live, verify=True, max_steps=25)
+            report = run_task(instruction, options,
+                              AutoGate(approve=args.auto_approve))
+            return report.summary
+
+        assistant = voice.VoiceAssistant(
+            on_task=_agent,
+            wake_words=(args.wake,) if args.wake else voice.DEFAULT_WAKE_WORDS,
+            require_wake=not args.no_wake)
+        print("Listening" + (f" for the wake word {args.wake!r}" if not args.no_wake else "")
+              + " — Ctrl+C to stop.")
+        if not _ensure_llm(llm):
+            print("note: Ollama is unavailable; instant commands still work, "
+                  "but agent tasks will fail.", file=sys.stderr)
+        try:
+            assistant.run()
+        except KeyboardInterrupt:
+            print("\nvoice off")
+        return 0
+
+    if args.cmd in ("install-autostart", "uninstall-autostart",
+                    "autostart-status"):
+        from omnipilot import autostart
+        if args.cmd == "install-autostart":
+            path = autostart.install(voice=args.voice,
+                                     voice_live=args.voice_live)
+            print(f"Installed login launcher: {path}")
+            print(f"Command: {autostart.status()['command']}")
+            if args.voice:
+                print("OmniPilot will start with your computer, open its console, "
+                      "greet you out loud, ask which task you want, and then "
+                      "listen for 'jarvis'.")
+                if not args.voice_live:
+                    print("Note: keystroke steps stay a dry run. Re-run with "
+                          "--voice-live to let spoken tasks control the keyboard.")
+            else:
+                print("OmniPilot will now start with your computer and open its console.")
+            return 0
+        if args.cmd == "uninstall-autostart":
+            removed = autostart.uninstall()
+            print("Removed the login launcher." if removed
+                  else "No login launcher was installed.")
+            return 0
+        for key, value in autostart.status().items():
+            print(f"{key:9}: {value}")
+        return 0
+
     if args.cmd == "status":
+        from omnipilot.state.task_state import load_task
         task = load_task(args.task_id)
         _print_plan(task)
         return 0
 
     if args.cmd == "shot":
+        from omnipilot.tools.screenshots import capture
         path = capture(label=args.label)
         print(f"Captured: {path}")
         return 0
 
-    if args.cmd in ("describe", "locate") and not llm.check_health():
-        print("ERROR: Ollama is not running. Start it with: ollama serve", file=sys.stderr)
+    if args.cmd in ("describe", "locate") and not _ensure_llm(llm):
         return 1
     if args.cmd == "describe":
+        from omnipilot.agents.vision import VisionAgent
         obs = VisionAgent(llm).describe(args.screenshot, prompt_hint=args.hint)
         print(f"Image     : {obs.image_path}")
         print(f"\nDescription:\n{obs.description}\n")
@@ -154,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {e}")
         return 0
     if args.cmd == "locate":
+        from omnipilot.agents.vision import VisionAgent
         loc = VisionAgent(llm).locate(args.screenshot, args.target)
         print(f"Target  : {loc.element}")
         print(f"Found   : {loc.found}")
@@ -162,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd in ("type", "click"):
+        from omnipilot.tools.desktop import DesktopController
         live = getattr(args, "live", False)
         ctrl = DesktopController(dry_run=not live)
         if args.cmd == "type":
@@ -206,12 +447,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if call.ok else 1
 
     if args.cmd == "run":
-        if not llm.check_health():
-            print("ERROR: Ollama is not running. Start it with: ollama serve",
-                  file=sys.stderr)
+        if not _ensure_llm(llm):
             return 1
         from omnipilot.execution import RunOptions, run_task
         from omnipilot.hitl import make_gate
+        from omnipilot.llm import LLMError
         from omnipilot.safety import SafetyPolicy
         options = RunOptions(live=args.live, headed=args.headed,
                              verify=not args.no_verify,
@@ -284,9 +524,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # plan
-    if not llm.check_health():
-        print("ERROR: Ollama is not running. Start it with: ollama serve", file=sys.stderr)
+    if not _ensure_llm(llm):
         return 1
+    from omnipilot.agents.planner import Planner
+    from omnipilot.llm import LLMError
     try:
         planner = Planner(llm)
         task = planner.plan(args.instruction)
