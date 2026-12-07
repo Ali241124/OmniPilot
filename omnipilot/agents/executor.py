@@ -11,6 +11,10 @@ then applies it to the matching tool:
              Dry-run unless `live=True` (safety-first, see tools/desktop).
 - file     → sandboxed read/write under the project root
 
+- **evidence** — `evidence_for(step, task)` collects fresh, cheap evidence
+  (live page state, a new screen description, file contents) that the
+  Phase 6 Verifier judges instead of trusting the executor's claim.
+
 `excel` and `unknown` surfaces are not implemented yet and fail the step
 gracefully so the loop stops instead of guessing.
 """
@@ -43,6 +47,7 @@ CURRENT PAGE
   TEXT:  {text}
 
 STEP TO COMPLETE (from the plan): {step}
+{fix}
 
 Reply with EXACTLY one JSON object and nothing else:
   {{"op": "goto", "url": "https://..."}}
@@ -59,6 +64,7 @@ _DESKTOP_SCHEMA = """\
 You drive the physical desktop (mouse/keyboard) via JSON actions.
 STEP TO COMPLETE: {step}
 Context so far: {context}
+{fix}
 
 Reply with EXACTLY one JSON object and nothing else:
   {{"op": "type", "text": "..."}}
@@ -73,6 +79,7 @@ _FILE_SCHEMA = """\
 You perform file operations relative to the project root via JSON actions.
 STEP TO COMPLETE: {step}
 Context so far: {context}
+{fix}
 
 Reply with EXACTLY one JSON object and nothing else:
   {{"op": "write_file", "path": "output/notes.txt", "content": "..."}}
@@ -123,6 +130,43 @@ class SurfaceDispatcher:
                               "(browser/desktop/file are; excel comes later)")
         return handler(step, task)
 
+    def _fix_hint(self, step: TaskStep, task: Task) -> str:
+        """A Phase-6 correction to feed back into the next attempt."""
+        return str(task.context.get(f"step{step.index}_fix", "")).strip()
+
+    # ---- evidence for the Phase 6 Verifier ------------------------------
+    def evidence_for(self, step: TaskStep, task: Task) -> dict:
+        """Fresh, cheap evidence about the current state of a step's surface.
+
+        The Verifier judges this, not the executor's self-report.
+        """
+        ev: dict = {"surface": step.surface, "step": step.index}
+        if step.surface == "browser":
+            b = self._browser
+            if b is not None:
+                ev.update(url=b.url, title=b.title,
+                          body=b.page_text_snippet(1_500))
+            else:
+                ev["note"] = "browser was not opened during this run"
+        elif step.surface == "desktop":
+            try:
+                from omnipilot.agents.vision import VisionAgent
+                from omnipilot.tools.screenshots import capture
+                shot = capture(label=f"verify_{step.index}")
+                obs = VisionAgent(self.llm).describe(shot)
+                ev.update(screenshot=str(shot), description=obs.description,
+                          elements=obs.elements[:10])
+            except Exception as exc:  # verification must never crash a run
+                ev["note"] = f"screen evidence unavailable: {exc}"
+        elif step.surface == "file":
+            ev.update(
+                last_write=str((task.context.get("last_write") or {}).get("path", "")),
+                extracts=task.context.get("extracts", [])[-5:],
+            )
+        ev["claimed"] = step.error or (step.result or {}).get("summary") or \
+            step.result
+        return ev
+
     # ---- browser --------------------------------------------------------
     def _compile(self, llm, prompt: str) -> Optional[dict]:
         raw = llm.chat([{"role": "user", "content": prompt}],
@@ -133,8 +177,10 @@ class SurfaceDispatcher:
         b = self._get_browser()
         url, title = b.url, b.title
         text = b.page_text_snippet(1_500) if b.url else "(no page loaded yet)"
+        fix = self._fix_hint(step, task)
         action = self._compile(self.llm, _BROWSER_SCHEMA.format(
-            url=url, title=title, text=text, step=step.description))
+            url=url, title=title, text=text, step=step.description,
+            fix=f"PREVIOUS ATTEMPT FAILED — correction to apply: {fix}" if fix else ""))
         if action is None:
             return StepReport(False, "browser: LLM returned no JSON action")
         op = action.get("op")
@@ -199,8 +245,10 @@ class SurfaceDispatcher:
     def _run_desktop(self, step: TaskStep, task: Task) -> StepReport:
         d = self._get_desktop()
         context = json.dumps(task.context, default=str)[:500]
+        fix = self._fix_hint(step, task)
         action = self._compile(self.llm, _DESKTOP_SCHEMA.format(
-            step=step.description, context=context))
+            step=step.description, context=context,
+            fix=f"PREVIOUS ATTEMPT FAILED — correction to apply: {fix}" if fix else ""))
         if action is None:
             return StepReport(False, "desktop: LLM returned no JSON action")
         op = action.get("op")
@@ -259,8 +307,10 @@ class SurfaceDispatcher:
     # ---- file -----------------------------------------------------------
     def _run_file(self, step: TaskStep, task: Task) -> StepReport:
         context = json.dumps(task.context, default=str)[:500]
+        fix = self._fix_hint(step, task)
         action = self._compile(self.llm, _FILE_SCHEMA.format(
-            step=step.description, context=context))
+            step=step.description, context=context,
+            fix=f"PREVIOUS ATTEMPT FAILED — correction to apply: {fix}" if fix else ""))
         if action is None:
             return StepReport(False, "file: LLM returned no JSON action")
         op = action.get("op")
@@ -272,6 +322,8 @@ class SurfaceDispatcher:
                 return StepReport(False, str(exc))
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(action.get("content", ""), encoding="utf-8")
+            task.context["last_write"] = {"path": str(p),
+                                          "chars": len(action.get("content", ""))}
             return StepReport(True, f"wrote {p}", {"path": str(p)})
         if op == "read_file":
             try:

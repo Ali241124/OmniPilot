@@ -90,6 +90,10 @@ def main(argv: list[str] | None = None) -> int:
                       help="show the browser window (default: headless)")
     sr.add_argument("--retries", type=int, default=2,
                       help="max retries per failed step (default 2)")
+    sr.add_argument("--no-verify", action="store_true",
+                      help="skip verification (pure Phase-5 execution)")
+    sr.add_argument("--corrections", type=int, default=1,
+                      help="max final goal-correction passes (default 1)")
 
     args = p.parse_args(argv)
     llm = OllamaClient()
@@ -161,7 +165,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             result = execute_task(task, llm, live=args.live,
                                   headless=not args.headed,
-                                  max_retries=args.retries)
+                                  max_retries=args.retries,
+                                  verify=not args.no_verify,
+                                  max_corrections=args.corrections)
         except LLMError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1

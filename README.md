@@ -29,8 +29,11 @@ python -m omnipilot type "Hello"          # dry-run, no real input
 ```
 
 `run` = full pipeline: **Plan → execute step-by-step (LangGraph) → verify
-outcome**. Browser steps run in headless Chromium; desktop steps are
-dry-run unless you pass `--live`.
+each step → self-correct → verify final goal**. Browser steps run in
+headless Chromium; desktop steps are dry-run unless you pass `--live`.
+Verification is on by default; add `--no-verify` for pure Phase-5
+execution, or `--corrections N` to allow up to N final goal-correction
+passes.
 
 ## Architecture
 
@@ -69,8 +72,13 @@ dry-run unless you pass `--live`.
   compiles each step into one JSON action via the local LLM and applies
   it to the browser / desktop (dry-run or `--live`) / file surface.
 - **Graph** (`omnipilot/agents/graph.py`) — the LangGraph state machine
-  that walks a planned Task step by step, with per-step retries, and
-  persists status at every transition. `omnipilot run` drives this.
+  that walks a planned Task step by step, verifies each step, and
+  self-corrects when the goal isn't met. `omnipilot run` drives this.
+- **Verifier** (`omnipilot/agents/verifier.py`) — a skeptical LLM judge:
+  checks each step against fresh evidence (live page state, a new screen
+  description, file contents), and checks the final goal. Rejections
+  plant a `fix_hint` that the next executor attempt uses; a failed goal
+  check triggers LLM-planned corrective steps (budgeted).
 - **Screenshots** (`omnipilot/tools/screenshots.py`) — capture the
   primary screen to timestamped PNGs.
 - **State** (`omnipilot/state/task_state.py`) — `Task` / `TaskStep`
@@ -89,7 +97,7 @@ dry-run unless you pass `--live`.
 | 3 — mouse/keyboard automation (dry-run) | ✅ |
 | 4 — browser automation (Playwright, DOM grounding) | ✅ |
 | 5 — multi-step autonomous workflow (LangGraph loop) | ✅ |
-| 6 — verification & self-correction | ⏸ |
+| 6 — verification & self-correction | ✅ |
 | 7 — MCP tool integration | ⏸ |
 | 8 — human-in-the-loop, safety, FastAPI + Streamlit UI | ⏸ |
 
