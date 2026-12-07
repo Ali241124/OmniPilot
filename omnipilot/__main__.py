@@ -1,10 +1,12 @@
 """OmniPilot CLI.
 
 Usage:
-  python -m omnipilot plan "Open Chrome, visit LinkedIn, search for AI
-      Engineer Intern jobs in Lahore, collect five listings, save to Excel"
+  python -m omnipilot plan "Open Chrome, visit LinkedIn, ..."
   python -m omnipilot status <task_id>
   python -m omnipilot health
+  python -m omnipilot shot [label]
+  python -m omnipilot describe <screenshot> [hint]
+  python -m omnipilot locate <screenshot> "element to find"
 """
 from __future__ import annotations
 
@@ -14,6 +16,8 @@ import sys
 
 from omnipilot.llm import OllamaClient, LLMError
 from omnipilot.agents.planner import Planner
+from omnipilot.agents.vision import VisionAgent
+from omnipilot.tools.screenshots import capture
 from omnipilot.state.task_state import Task, load_task, STATE_DIR
 
 
@@ -42,6 +46,17 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("health", help="Check Ollama connectivity")
 
+    sp2 = sub.add_parser("shot", help="Capture the screen to a timestamped PNG")
+    sp2.add_argument("label", nargs="?", default="", help="short label for the filename")
+
+    sd = sub.add_parser("describe", help="Describe a screenshot with the vision model")
+    sd.add_argument("screenshot")
+    sd.add_argument("hint", nargs="?", default="", help="what you are looking for")
+
+    sl = sub.add_parser("locate", help="Locate an element in a screenshot")
+    sl.add_argument("screenshot")
+    sl.add_argument("target", help="description of the element to find")
+
     args = p.parse_args(argv)
     llm = OllamaClient()
 
@@ -55,6 +70,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "status":
         task = load_task(args.task_id)
         _print_plan(task)
+        return 0
+
+    if args.cmd == "shot":
+        path = capture(label=args.label)
+        print(f"Captured: {path}")
+        return 0
+
+    if args.cmd in ("describe", "locate") and not llm.check_health():
+        print("ERROR: Ollama is not running. Start it with: ollama serve", file=sys.stderr)
+        return 1
+    if args.cmd == "describe":
+        obs = VisionAgent(llm).describe(args.screenshot, prompt_hint=args.hint)
+        print(f"Image     : {obs.image_path}")
+        print(f"\nDescription:\n{obs.description}\n")
+        print("Elements:")
+        for e in obs.elements:
+            print(f"  - {e}")
+        return 0
+    if args.cmd == "locate":
+        loc = VisionAgent(llm).locate(args.screenshot, args.target)
+        print(f"Target  : {loc.element}")
+        print(f"Found   : {loc.found}")
+        print(f"Region  : {loc.region}")
+        print(f"Details : {loc.details}")
         return 0
 
     # plan
