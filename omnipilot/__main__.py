@@ -82,6 +82,19 @@ def main(argv: list[str] | None = None) -> int:
     sb.add_argument("--find-name", default="", help="role name, e.g. 'Apply'")
     sb.add_argument("--text", action="store_true", help="print a text snippet of the page")
 
+    # ---- Phase 7: MCP tool integration ----------------------------------
+    sm = sub.add_parser("mcp-servers", help="List configured MCP servers and their tools")
+    sm.add_argument("--config", default="", help="path to an mcp.json (default config/mcp.json)")
+
+    scall = sub.add_parser("mcp-call", help="Call one MCP tool directly")
+    scall.add_argument("server", help="server name from config/mcp.json")
+    scall.add_argument("tool", help="tool name advertised by that server")
+    scall.add_argument("args", nargs="?", default="{}",
+                       help="JSON object of tool arguments")
+    scall.add_argument("--config", default="", help="path to an mcp.json")
+    scall.add_argument("--timeout", type=float, default=0,
+                       help="override the server timeout (seconds)")
+
     sr = sub.add_parser("run", help="Plan AND autonomously execute an instruction (Phase 5)")
     sr.add_argument("instruction")
     sr.add_argument("--live", action="store_true",
@@ -145,14 +158,55 @@ def main(argv: list[str] | None = None) -> int:
         print(ctrl.summary())
         return 0
 
+    if args.cmd in ("mcp-servers", "mcp-call"):
+        from pathlib import Path
+        from omnipilot.mcp import MCPClient
+        from omnipilot.mcp.config import load_mcp_servers
+        cfg = Path(args.config) if args.config else None
+        client = MCPClient(load_mcp_servers(cfg))
+        if args.cmd == "mcp-servers":
+            if not client.servers:
+                print("No MCP servers configured (config/mcp.json absent or empty).")
+                return 0
+            rc = 0
+            for name in client.available_servers():
+                ok, tools, err = client.discover(name)
+                print(f"== {name} ==")
+                if not ok:
+                    print(f"   UNAVAILABLE: {err}")
+                    rc = 1
+                    continue
+                if not tools:
+                    print("   (no tools)")
+                for t in tools:
+                    print(f"   {t.name}: {t.description}")
+                    for k, v in (t.input_schema.get("properties") or {}).items():
+                        print(f"      - {k}: {v.get('description') or v.get('type', '?')}")
+            return rc
+        args_dict = json.loads(args.args or "{}")
+        call = client.call(args.server, args.tool, args_dict,
+                           timeout=args.timeout or None)
+        print(f"{'OK' if call.ok else 'ERROR'}: {call.detail}")
+        if call.result is not None:
+            print(json.dumps(call.result, indent=2, default=str)[:4000])
+        return 0 if call.ok else 1
+
     if args.cmd == "run":
         if not llm.check_health():
             print("ERROR: Ollama is not running. Start it with: ollama serve",
                   file=sys.stderr)
             return 1
         try:
+            from omnipilot.mcp import MCPClient
+            mcp = MCPClient()
+            catalog: list[str] = []
+            for name in mcp.available_servers():
+                ok, tools, err = mcp.discover(name)
+                if ok:
+                    catalog += [f"{name}/{t.name}" for t in tools]
+            print(f"MCP tools : {', '.join(catalog) if catalog else '(none configured/responding)'}")
             planner = Planner(llm)
-            task = planner.plan(args.instruction)
+            task = planner.plan(args.instruction, mcp_tools=catalog or None)
         except LLMError as exc:
             print(f"ERROR: planning failed: {exc}", file=sys.stderr)
             return 1
@@ -167,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
                                   headless=not args.headed,
                                   max_retries=args.retries,
                                   verify=not args.no_verify,
-                                  max_corrections=args.corrections)
+                                  max_corrections=args.corrections,
+                                  mcp_client=mcp)
         except LLMError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1

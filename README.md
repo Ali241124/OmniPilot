@@ -26,6 +26,10 @@ python -m omnipilot browse https://example.com --find "h1" --text
 python -m omnipilot shot demo
 python -m omnipilot describe screenshots/<png> "what app is open"
 python -m omnipilot type "Hello"          # dry-run, no real input
+
+# Phase 7: MCP tools
+python -m omnipilot mcp-servers                        # configured servers + tools
+python -m omnipilot mcp-call omnipilot-demo echo '{"message":"hi"}'
 ```
 
 `run` = full pipeline: **Plan → execute step-by-step (LangGraph) → verify
@@ -33,7 +37,8 @@ each step → self-correct → verify final goal**. Browser steps run in
 headless Chromium; desktop steps are dry-run unless you pass `--live`.
 Verification is on by default; add `--no-verify` for pure Phase-5
 execution, or `--corrections N` to allow up to N final goal-correction
-passes.
+passes. Steps the planner tags `mcp` run tools from any MCP server in
+`config/mcp.json` (a bundled `omnipilot-demo` server is included).
 
 ## Architecture
 
@@ -46,11 +51,11 @@ passes.
                     │
         ┌───────────┼───────────────┐
         │           │               │
-   browser      desktop          file/excel
-   (Phase 4)    (Phases 3/5)     (later)
-        │           │               │
-   Playwright  PyAutoGUI         openpyxl
-   DOM grounding  vision grounding
+   browser      desktop          file/excel     mcp
+   (Phase 4)    (Phases 3/5)     (later)        (Phase 7)
+        │           │               │              │
+   Playwright  PyAutoGUI         openpyxl     MCP stdio
+   DOM grounding  vision grounding                   servers
                     │
                 ┌───▼───┐
                 │ Verify│  Phase 6
@@ -76,9 +81,17 @@ passes.
   self-corrects when the goal isn't met. `omnipilot run` drives this.
 - **Verifier** (`omnipilot/agents/verifier.py`) — a skeptical LLM judge:
   checks each step against fresh evidence (live page state, a new screen
-  description, file contents), and checks the final goal. Rejections
+  description, file contents, the last MCP call), and checks the final
+  goal. Rejections
   plant a `fix_hint` that the next executor attempt uses; a failed goal
   check triggers LLM-planned corrective steps (budgeted).
+- **MCP** (`omnipilot/mcp/`) — Phase 7. `MCPClient` talks to stdio MCP
+  servers from `config/mcp.json` (a short-lived subprocess per
+  discover/call, so a broken server never crashes a task). The executor
+  gained a fourth surface: `mcp` — the LLM picks server/tool/arguments
+  from the discovered catalog. `omnipilot.mcp.servers.demo` is a bundled
+  stdio server (echo, current_time, screenshot, read_file) that proves
+  the whole round-trip.
 - **Screenshots** (`omnipilot/tools/screenshots.py`) — capture the
   primary screen to timestamped PNGs.
 - **State** (`omnipilot/state/task_state.py`) — `Task` / `TaskStep`
@@ -98,7 +111,7 @@ passes.
 | 4 — browser automation (Playwright, DOM grounding) | ✅ |
 | 5 — multi-step autonomous workflow (LangGraph loop) | ✅ |
 | 6 — verification & self-correction | ✅ |
-| 7 — MCP tool integration | ⏸ |
+| 7 — MCP tool integration | ✅ |
 | 8 — human-in-the-loop, safety, FastAPI + Streamlit UI | ⏸ |
 
 ## Grounding strategy (decided)

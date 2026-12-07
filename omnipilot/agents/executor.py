@@ -10,10 +10,13 @@ then applies it to the matching tool:
              Clicks are grounded via the vision model's coarse region.
              Dry-run unless `live=True` (safety-first, see tools/desktop).
 - file     → sandboxed read/write under the project root
+- mcp      → a tool call on a configured MCP server (Phase 7); the LLM
+             picks the server/tool/arguments from the discovered catalog
 
 - **evidence** — `evidence_for(step, task)` collects fresh, cheap evidence
-  (live page state, a new screen description, file contents) that the
-  Phase 6 Verifier judges instead of trusting the executor's claim.
+  (live page state, a new screen description, file contents, the last MCP
+  call) that the Phase 6 Verifier judges instead of trusting the
+  executor's claim.
 
 `excel` and `unknown` surfaces are not implemented yet and fail the step
 gracefully so the loop stops instead of guessing.
@@ -87,15 +90,33 @@ Reply with EXACTLY one JSON object and nothing else:
   {{"op": "done", "summary": "..."}}
 """
 
+_MCP_SCHEMA = """\
+You call tools on configured MCP (Model Context Protocol) servers.
+AVAILABLE MCP TOOLS:
+{tools}
+
+STEP TO COMPLETE: {step}
+Context so far: {context}
+{fix}
+
+Reply with EXACTLY one JSON object and nothing else:
+  {{"op": "call", "server": "server name", "tool": "tool name", "arguments": {{...}}}}
+  {{"op": "done", "summary": "..."}}
+Pick the single tool call that makes the most progress on the step;
+"arguments" must match that tool's input schema.
+"""
+
 
 class SurfaceDispatcher:
     def __init__(self, llm: OllamaClient, live: bool = False,
-                 headless: bool = True):
+                 headless: bool = True, mcp_client=None):
         self.llm = llm
         self.live = live
         self.headless = headless
         self._browser = None
         self._desktop = None
+        self._mcp = mcp_client
+        self._mcp_tools: dict[str, list] = {}
 
     # ---- lazy tool handles (one browser for the whole run) -------------
     def _get_browser(self):
@@ -123,11 +144,12 @@ class SurfaceDispatcher:
             "browser": self._run_browser,
             "desktop": self._run_desktop,
             "file": self._run_file,
+            "mcp": self._run_mcp,
         }.get(step.surface)
         if handler is None:
             return StepReport(False,
                               f"surface {step.surface!r} is not implemented yet "
-                              "(browser/desktop/file are; excel comes later)")
+                              "(browser/desktop/file/mcp are; excel comes later)")
         return handler(step, task)
 
     def _fix_hint(self, step: TaskStep, task: Task) -> str:
@@ -163,6 +185,8 @@ class SurfaceDispatcher:
                 last_write=str((task.context.get("last_write") or {}).get("path", "")),
                 extracts=task.context.get("extracts", [])[-5:],
             )
+        elif step.surface == "mcp":
+            ev.update(last_mcp=task.context.get("last_mcp"))
         ev["claimed"] = step.error or (step.result or {}).get("summary") or \
             step.result
         return ev
@@ -346,3 +370,48 @@ class SurfaceDispatcher:
         if p != root and root not in p.parents:
             raise ValueError(f"path {rel!r} escapes the project sandbox")
         return p
+
+    # ---- mcp ------------------------------------------------------------
+    def _mcp_client(self):
+        if self._mcp is None:
+            from omnipilot.mcp import MCPClient
+            self._mcp = MCPClient()
+        return self._mcp
+
+    def _mcp_catalog(self) -> list:
+        """Discover tools once per run (lazy); [] when no server answers."""
+        mcp = self._mcp_client()
+        if not self._mcp_tools:
+            for name in mcp.available_servers():
+                ok, tools, err = mcp.discover(name)
+                self._mcp_tools[name] = tools
+        return [f"{s}/{t.name}: {t.description}"
+                for s, tools in self._mcp_tools.items() for t in tools]
+
+    def _run_mcp(self, step: TaskStep, task: Task) -> StepReport:
+        mcp = self._mcp_client()
+        catalog = self._mcp_catalog()
+        context = json.dumps(task.context, default=str)[:500]
+        fix = self._fix_hint(step, task)
+        action = self._compile(self.llm, _MCP_SCHEMA.format(
+            tools="\n".join(catalog) if catalog
+            else "(none discovered — servers in config/mcp.json are not responding)",
+            step=step.description, context=context,
+            fix=f"PREVIOUS ATTEMPT FAILED — correction to apply: {fix}" if fix else ""))
+        if action is None:
+            return StepReport(False, "mcp: LLM returned no JSON action")
+        op = action.get("op")
+
+        if op == "call":
+            server = str(action.get("server", "")).strip()
+            tool = str(action.get("tool", "")).strip()
+            call = mcp.call(server, tool, action.get("arguments") or {})
+            task.context["last_mcp"] = {"server": server, "tool": tool,
+                                        "ok": call.ok, "detail": call.detail,
+                                        "result": call.result}
+            return StepReport(call.ok, f"mcp {server}/{tool}: {call.detail}",
+                              {"server": server, "tool": tool,
+                               "result": call.result})
+        if op == "done":
+            return StepReport(True, str(action.get("summary", "done")))
+        return StepReport(False, f"unknown mcp op {op!r}")

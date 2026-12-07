@@ -25,7 +25,7 @@ from omnipilot.llm import OllamaClient
 from omnipilot.llm.json_utils import extract_json
 from omnipilot.state.task_state import Task, TaskStep
 
-_SURFACES = ("browser", "desktop", "file")
+_SURFACES = ("browser", "desktop", "file", "mcp")
 
 
 @dataclass
@@ -111,7 +111,7 @@ class Verifier:
             f"STEPS ALREADY TAKEN: {json.dumps(steps, default=str)[:1_500]}\n"
             f"COLLECTED DATA: {json.dumps(task.context, default=str)[:1_000]}\n\n"
             'Reply with EXACTLY one JSON object: '
-            '{"steps": [{"description": "...", "surface": "browser|desktop|file"}]}. '
+            '{"steps": [{"description": "...", "surface": "browser|desktop|file|mcp"}]}. '
             "Use no more steps than necessary; an empty list if nothing can be done.\n"
         )
         raw = self.llm.chat([{"role": "user", "content": prompt}],

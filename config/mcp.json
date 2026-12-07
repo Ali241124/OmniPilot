@@ -1,0 +1,12 @@
+{
+  "servers": [
+    {
+      "name": "omnipilot-demo",
+      "command": "python",
+      "args": ["-m", "omnipilot.mcp.servers.demo"],
+      "env": {},
+      "cwd": ".",
+      "timeout": 30
+    }
+  ]
+}

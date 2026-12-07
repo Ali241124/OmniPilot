@@ -20,18 +20,19 @@ from omnipilot.llm import OllamaClient
 from omnipilot.llm.json_utils import extract_json
 from omnipilot.state.task_state import Task, TaskStep, TaskStatus
 
-SURFACES = ("browser", "desktop", "file", "excel", "unknown")
+SURFACES = ("browser", "desktop", "file", "excel", "mcp", "unknown")
 
 _SYSTEM = """You are OmniPilot's Planner Agent.
 Your job is ONLY to break a user instruction into a clear, ordered list of
 executable sub-tasks. Do NOT act on them. For each step, pick the single
-best tool surface from: browser, desktop, file, excel, unknown.
+best tool surface from: browser, desktop, file, excel, mcp, unknown.
 
 Definitions:
 - browser: any action on a web page (open URL, search, click, read, fill a form, navigate).
 - desktop: any action on a desktop application (open an app, click, keyboard).
 - file: reading/creating/organizing files or folders on disk.
 - excel: reading/writing a spreadsheet (.xlsx/.csv).
+- mcp: calling a tool on an external MCP server configured in config/mcp.json.
 - unknown: genuinely cannot be determined yet.
 
 Rules:
@@ -56,14 +57,20 @@ class Planner:
     def __init__(self, llm: OllamaClient):
         self.llm = llm
 
-    def plan(self, instruction: str, task: Optional[Task] = None) -> Task:
+    def plan(self, instruction: str, task: Optional[Task] = None,
+             mcp_tools: Optional[list[str]] = None) -> Task:
         task = task or Task(instruction=instruction)
         task.status = TaskStatus.READY
 
         user_msg = (
-            f"Instruction:\n{instruction}\n\n"
-            f"Now give your interpretation and step plan."
+            f"Instruction:\n{instruction}\n"
         )
+        if mcp_tools:
+            user_msg += (
+                f"\nConfigured MCP tools (reference them as server/tool): "
+                f"{', '.join(mcp_tools)}\n"
+            )
+        user_msg += "\nNow give your interpretation and step plan."
         raw = self.llm.chat(
             [
                 {"role": "system", "content": _SYSTEM},

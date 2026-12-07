@@ -245,15 +245,17 @@ def build_graph() -> StateGraph:
 def execute_task(task: Task, llm=None, live: bool = False, headless: bool = True,
                  max_retries: int = 2, dispatcher: Optional[SurfaceDispatcher] = None,
                  verifier: Optional[Verifier] = None, verify: bool = True,
-                 max_corrections: int = 1) -> ExecutionResult:
+                 max_corrections: int = 1, mcp_client=None) -> ExecutionResult:
     """Plan → run → verify → (correct) → finish. Persists state throughout.
 
     Pass pre-built `dispatcher`/`verifier` to override tool creation (tests,
     or the Phase 8 UI sharing one browser across tasks). `verify=False`
-    restores the pure Phase-5 behavior.
+    restores the pure Phase-5 behavior. `mcp_client` injects a shared
+    MCP client so mcp-surfaced steps reuse one discovery catalog.
     """
     if dispatcher is None:
-        dispatcher = SurfaceDispatcher(llm=llm, live=live, headless=headless)
+        dispatcher = SurfaceDispatcher(llm=llm, live=live, headless=headless,
+                                       mcp_client=mcp_client)
     if verifier is None:
         verifier = Verifier(llm)
 
