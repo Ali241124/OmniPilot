@@ -59,6 +59,15 @@ def _run_step(state: dict) -> dict:
 
     report = dispatcher.dispatch(step, task)
 
+    # Phase 8 gate outcomes are terminal (declined / denied / budget /
+    # kill-switch): they already set the step + task status and skipped
+    # the remaining steps. Don't burn the retry budget re-asking.
+    if not report.ok and (report.result or {}).get("stop"):
+        state.setdefault("log", []).append(
+            f"  [stop  ] #{step.index} ({step.surface:7}) {step.description}\n"
+            f"           → {report.detail}")
+        return state
+
     retries = state["retries"]            # exec-failures per step index
     vrejects = state["vrejects"]         # verifier rejections per step index
     max_retries = state["max_retries"]
@@ -172,6 +181,20 @@ def _finish(state: dict) -> dict:
         state["succeeded"] = False
         state["summary"] = (f"{done}/{len(task.steps)} steps completed. "
                             f"Failed at #{failed[0].index}: {failed[0].error}")
+        return state
+
+    # Phase 8: a run stopped by the gate (declined / denied / budget /
+    # kill switch) leaves steps SKIPPED, not FAILED — it is not a
+    # success, so don't run the goal check on a stopped task.
+    if task.status == TaskStatus.CANCELLED:
+        stopped = next((s.error for s in task.steps
+                        if s.status == StepStatus.SKIPPED and s.error),
+                       "stopped by user")
+        state.setdefault("log", []).append(
+            f"  [stop ] run cancelled: {stopped}")
+        state["succeeded"] = False
+        state["summary"] = (f"{done}/{len(task.steps)} steps completed, "
+                            f"run stopped: {stopped}")
         return state
 
     # all steps done — does the GOAL actually hold? (Phase 6 final check)

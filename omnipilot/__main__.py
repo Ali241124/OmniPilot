@@ -7,6 +7,8 @@ Usage:
   python -m omnipilot shot [label]
   python -m omnipilot describe <screenshot> [hint]
   python -m omnipilot locate <screenshot> "element to find"
+  python -m omnipilot run "..." [--live] [--hitl | --auto-approve]
+  python -m omnipilot ui [--port 8377]   # Phase-8 control plane + approvals UI
 """
 from __future__ import annotations
 
@@ -107,6 +109,18 @@ def main(argv: list[str] | None = None) -> int:
                       help="skip verification (pure Phase-5 execution)")
     sr.add_argument("--corrections", type=int, default=1,
                       help="max final goal-correction passes (default 1)")
+    # ---- Phase 8: safety / HITL posture --------------------------------
+    sr.add_argument("--hitl", action="store_true",
+                      help="ask for approval on sensitive actions (interactive "
+                           "console; non-interactive input declines)")
+    sr.add_argument("--auto-approve", action="store_true",
+                      help="auto-approve all safety ASKs (CI / unattended runs)")
+    sr.add_argument("--max-steps", type=int, default=25,
+                      help="hard action budget per task (default 25)")
+
+    su = sub.add_parser("ui", help="Launch the Phase-8 control plane (FastAPI + uvicorn)")
+    su.add_argument("--host", default="127.0.0.1")
+    su.add_argument("--port", type=int, default=8377)
 
     args = p.parse_args(argv)
     llm = OllamaClient()
@@ -196,41 +210,54 @@ def main(argv: list[str] | None = None) -> int:
             print("ERROR: Ollama is not running. Start it with: ollama serve",
                   file=sys.stderr)
             return 1
-        try:
-            from omnipilot.mcp import MCPClient
-            mcp = MCPClient()
-            catalog: list[str] = []
-            for name in mcp.available_servers():
-                ok, tools, err = mcp.discover(name)
-                if ok:
-                    catalog += [f"{name}/{t.name}" for t in tools]
-            print(f"MCP tools : {', '.join(catalog) if catalog else '(none configured/responding)'}")
-            planner = Planner(llm)
-            task = planner.plan(args.instruction, mcp_tools=catalog or None)
-        except LLMError as exc:
-            print(f"ERROR: planning failed: {exc}", file=sys.stderr)
-            return 1
-        _print_plan(task)
-
-        from omnipilot.agents.graph import execute_task
+        from omnipilot.execution import RunOptions, run_task
+        from omnipilot.hitl import make_gate
+        from omnipilot.safety import SafetyPolicy
+        options = RunOptions(live=args.live, headed=args.headed,
+                             verify=not args.no_verify,
+                             max_retries=args.retries,
+                             max_corrections=args.corrections,
+                             max_steps=args.max_steps)
+        gate = make_gate(args)
         print("\n=== OmniPilot autonomous run ===")
-        print(f"desktop mode: {'LIVE' if args.live else 'dry-run (pass --live to drive input)'}")
-        print(f"browser mode: {'headed' if args.headed else 'headless'}\n")
+        print(f"desktop mode : {'LIVE' if args.live else 'dry-run (pass --live to drive input)'}")
+        print(f"browser mode : {'headed' if args.headed else 'headless'}")
+        print(f"safety       : {SafetyPolicy(live=args.live).describe()}")
+        print(f"approval gate: {type(gate).__name__}")
+        if type(gate).__name__ == "AutoGate" and not getattr(gate, "approve", False):
+            print("               (sensitive actions will be declined — "
+                  "pass --hitl or --auto-approve)")
         try:
-            result = execute_task(task, llm, live=args.live,
-                                  headless=not args.headed,
-                                  max_retries=args.retries,
-                                  verify=not args.no_verify,
-                                  max_corrections=args.corrections,
-                                  mcp_client=mcp)
+            report = run_task(args.instruction, options, gate, llm=llm)
         except LLMError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        if result.succeeded:
-            print(f"\nTask {task.task_id}: SUCCEEDED — {result.summary}")
+        task = report.task
+        if task.get("steps"):
+            print("\n=== plan ===")
+            for s in task["steps"]:
+                print(f"  [{s['status']:7}] #{s['index']} ({s['surface']:7}) "
+                      f"{s['description']}")
+        for a in report.approvals:
+            print(f"  approval: step #{a['step']} → {a['decision']} "
+                  f"({a.get('note', '')})")
+        for d in report.denied:
+            print(f"  denied  : step #{d['step']} — {d['reason']}")
+        if report.succeeded:
+            print(f"\nTask {report.task_id}: SUCCEEDED — {report.summary}")
             return 0
-        print(f"\nTask {task.task_id}: FAILED — {result.summary}")
+        print(f"\nTask {report.task_id}: {report.status.upper()} — {report.summary}")
         return 1
+
+    if args.cmd == "ui":
+        import uvicorn
+        from omnipilot.ui.api import app as api_app
+        base = f"http://{args.host}:{args.port}"
+        print(f"OmniPilot control plane → {base}  (API docs at {base}/docs)")
+        print("UI → ./.venv/Scripts/streamlit run omnipilot/ui/app.py")
+        api_app.state.title = "OmniPilot Control Plane"
+        uvicorn.run(api_app, host=args.host, port=args.port)
+        return 0
 
     if args.cmd == "browse":
         from omnipilot.tools.browser import BrowserController

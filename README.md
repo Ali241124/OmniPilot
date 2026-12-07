@@ -30,6 +30,10 @@ python -m omnipilot type "Hello"          # dry-run, no real input
 # Phase 7: MCP tools
 python -m omnipilot mcp-servers                        # configured servers + tools
 python -m omnipilot mcp-call omnipilot-demo echo '{"message":"hi"}'
+
+# Phase 8: control plane + approvals UI
+python -m omnipilot ui                     # terminal 1 — FastAPI on :8377
+./.venv/Scripts/streamlit run omnipilot/ui/app.py   # terminal 2 — approvals UI
 ```
 
 `run` = full pipeline: **Plan → execute step-by-step (LangGraph) → verify
@@ -92,6 +96,16 @@ passes. Steps the planner tags `mcp` run tools from any MCP server in
   from the discovered catalog. `omnipilot.mcp.servers.demo` is a bundled
   stdio server (echo, current_time, screenshot, read_file) that proves
   the whole round-trip.
+- **Safety & HITL** (`omnipilot/safety.py`, `omnipilot/hitl.py`,
+  `omnipilot/execution.py`) — Phase 8. A pure rule book (`SafetyPolicy`
+  → ALLOW / ASK / DENY) is interposed before every surface dispatch;
+  ASKs go to a gate (console, auto, or UI-backed `UIServerGate`).
+  `run_task()` is the shared orchestrator: plan → gate → execute →
+  verify, with a per-run kill switch and a hard step budget.
+- **UI** (`omnipilot/ui/`) — a FastAPI control plane (`api.py` +
+  `TaskRegistry` in `registry.py`) where tasks run on worker threads
+  and pause for approvals; a Streamlit front end (`app.py`) polls it
+  and renders the approvals queue and task audit trail.
 - **Screenshots** (`omnipilot/tools/screenshots.py`) — capture the
   primary screen to timestamped PNGs.
 - **State** (`omnipilot/state/task_state.py`) — `Task` / `TaskStep`
@@ -112,7 +126,7 @@ passes. Steps the planner tags `mcp` run tools from any MCP server in
 | 5 — multi-step autonomous workflow (LangGraph loop) | ✅ |
 | 6 — verification & self-correction | ✅ |
 | 7 — MCP tool integration | ✅ |
-| 8 — human-in-the-loop, safety, FastAPI + Streamlit UI | ⏸ |
+| 8 — human-in-the-loop, safety, FastAPI + Streamlit UI | ✅ |
 
 ## Grounding strategy (decided)
 
@@ -127,8 +141,23 @@ passes. Steps the planner tags `mcp` run tools from any MCP server in
   Pass `--live` to actually drive the mouse/keyboard.
 - `pyautogui.FAILSAFE` is on: slam the mouse to the top-left corner to
   abort any live automation.
-- Phase 8 adds human approval before sensitive actions (sending mail,
-  submitting forms).
+- **Safety policy** (`omnipilot/safety.py`) — every step is checked
+  before execution: destructive wording is denied outright, live desktop
+  input and sensitive wording (sending mail, submitting forms) require
+  approval. Approvals are remembered per step so a retry never asks
+  twice.
+- **Approval gates** (`omnipilot/hitl.py`) — a safety ASK is answered by
+  a `Gate`:
+  - `python -m omnipilot run "..."` with **no flag** declines every ASK
+    (the safe default for unattended runs).
+  - `--hitl` asks on the console (`y`/`n`); non-interactive input
+    declines.
+  - `--auto-approve` approves all ASKs (CI).
+  - `--max-steps N` caps the action budget per task.
+- **Control plane** (`omnipilot/ui/`) — `omnipilot ui` starts a FastAPI
+  app; tasks run on worker threads and block on a UI-backed gate while a
+  sensitive step waits. The Streamlit page polls the same API, shows the
+  pending approvals, and offers Approve / Decline / Stop buttons.
 
 ## Testing
 
