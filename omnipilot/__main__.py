@@ -36,6 +36,11 @@ def _print_plan(task: Task) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows consoles default to cp1252; LLM output can contain arbitrary
+    # unicode — never let an encoding error kill a run.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="omnipilot")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -76,6 +81,15 @@ def main(argv: list[str] | None = None) -> int:
     sb.add_argument("--find-role", default="", help="accessibility role to locate (e.g. button)")
     sb.add_argument("--find-name", default="", help="role name, e.g. 'Apply'")
     sb.add_argument("--text", action="store_true", help="print a text snippet of the page")
+
+    sr = sub.add_parser("run", help="Plan AND autonomously execute an instruction (Phase 5)")
+    sr.add_argument("instruction")
+    sr.add_argument("--live", action="store_true",
+                      help="desktop steps actually drive input (default: dry-run)")
+    sr.add_argument("--headed", action="store_true",
+                      help="show the browser window (default: headless)")
+    sr.add_argument("--retries", type=int, default=2,
+                      help="max retries per failed step (default 2)")
 
     args = p.parse_args(argv)
     llm = OllamaClient()
@@ -126,6 +140,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"mode: {'LIVE' if live else 'dry-run'}\n")
         print(ctrl.summary())
         return 0
+
+    if args.cmd == "run":
+        if not llm.check_health():
+            print("ERROR: Ollama is not running. Start it with: ollama serve",
+                  file=sys.stderr)
+            return 1
+        try:
+            planner = Planner(llm)
+            task = planner.plan(args.instruction)
+        except LLMError as exc:
+            print(f"ERROR: planning failed: {exc}", file=sys.stderr)
+            return 1
+        _print_plan(task)
+
+        from omnipilot.agents.graph import execute_task
+        print("\n=== OmniPilot autonomous run ===")
+        print(f"desktop mode: {'LIVE' if args.live else 'dry-run (pass --live to drive input)'}")
+        print(f"browser mode: {'headed' if args.headed else 'headless'}\n")
+        try:
+            result = execute_task(task, llm, live=args.live,
+                                  headless=not args.headed,
+                                  max_retries=args.retries)
+        except LLMError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if result.succeeded:
+            print(f"\nTask {task.task_id}: SUCCEEDED — {result.summary}")
+            return 0
+        print(f"\nTask {task.task_id}: FAILED — {result.summary}")
+        return 1
 
     if args.cmd == "browse":
         from omnipilot.tools.browser import BrowserController

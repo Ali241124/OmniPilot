@@ -20,11 +20,17 @@ pip install -r requirements.txt
 # 3. Use the CLI
 python -m omnipilot health
 python -m omnipilot plan "Open Chrome, visit example.com, note the title"
+python -m omnipilot run "Visit https://example.com and extract the main heading"
 python -m omnipilot status <task_id>
+python -m omnipilot browse https://example.com --find "h1" --text
 python -m omnipilot shot demo
 python -m omnipilot describe screenshots/<png> "what app is open"
 python -m omnipilot type "Hello"          # dry-run, no real input
 ```
+
+`run` = full pipeline: **Plan → execute step-by-step (LangGraph) → verify
+outcome**. Browser steps run in headless Chromium; desktop steps are
+dry-run unless you pass `--live`.
 
 ## Architecture
 
@@ -59,6 +65,12 @@ python -m omnipilot type "Hello"          # dry-run, no real input
   DOM-based grounding: locate elements by CSS selector or accessibility
   role, get their real viewport boxes, click/type without raw coordinates.
   Headless by default; `--headed` shows the window.
+- **Executor** (`omnipilot/agents/executor.py`) — `SurfaceDispatcher`:
+  compiles each step into one JSON action via the local LLM and applies
+  it to the browser / desktop (dry-run or `--live`) / file surface.
+- **Graph** (`omnipilot/agents/graph.py`) — the LangGraph state machine
+  that walks a planned Task step by step, with per-step retries, and
+  persists status at every transition. `omnipilot run` drives this.
 - **Screenshots** (`omnipilot/tools/screenshots.py`) — capture the
   primary screen to timestamped PNGs.
 - **State** (`omnipilot/state/task_state.py`) — `Task` / `TaskStep`
@@ -76,7 +88,7 @@ python -m omnipilot type "Hello"          # dry-run, no real input
 | 2 — screenshot capture + Vision agent | ✅ |
 | 3 — mouse/keyboard automation (dry-run) | ✅ |
 | 4 — browser automation (Playwright, DOM grounding) | ✅ |
-| 5 — multi-step autonomous workflow (LangGraph) | ⏸ |
+| 5 — multi-step autonomous workflow (LangGraph loop) | ✅ |
 | 6 — verification & self-correction | ⏸ |
 | 7 — MCP tool integration | ⏸ |
 | 8 — human-in-the-loop, safety, FastAPI + Streamlit UI | ⏸ |
