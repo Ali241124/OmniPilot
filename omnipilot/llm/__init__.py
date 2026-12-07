@@ -30,15 +30,20 @@ class LLMError(RuntimeError):
 class LLMConfig:
     base_url: str = DEFAULT_BASE_URL
     text_model: str = "qwen2.5:7b"
-    vision_model: str = "moondream:latest"
+    vision_model: str = "qwen2.5vl:7b"
     timeout: int = 180
     temperature: float = 0.0   # 0 for deterministic tool/JSON output
     max_retries: int = 2
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "LLMConfig":
-        """Load config from JSON if present, else fall back to defaults."""
-        path = Path(path) if path else Path(__file__).resolve().parent.parent / "config" / "llm.json"
+        """Load config from JSON if present, else fall back to defaults.
+
+        Default location: <project root>/config/llm.json.
+        """
+        if path is None:
+            path = Path(__file__).resolve().parents[2] / "config" / "llm.json"
+        path = Path(path)
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             return cls(**data)

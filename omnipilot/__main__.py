@@ -18,6 +18,7 @@ from omnipilot.llm import OllamaClient, LLMError
 from omnipilot.agents.planner import Planner
 from omnipilot.agents.vision import VisionAgent
 from omnipilot.tools.screenshots import capture
+from omnipilot.tools.desktop import DesktopController
 from omnipilot.state.task_state import Task, load_task, STATE_DIR
 
 
@@ -57,6 +58,17 @@ def main(argv: list[str] | None = None) -> int:
     sl.add_argument("screenshot")
     sl.add_argument("target", help="description of the element to find")
 
+    sd3 = sub.add_parser("type", help="Type text (dry-run by default — no real input)")
+    sd3.add_argument("text")
+    sd3.add_argument("--live", action="store_true",
+                      help="actually drive the keyboard (default is dry-run)")
+
+    sc = sub.add_parser("click", help="Click at x,y (dry-run by default)")
+    sc.add_argument("x", type=int)
+    sc.add_argument("y", type=int)
+    sc.add_argument("--live", action="store_true",
+                      help="actually move the cursor and click")
+
     args = p.parse_args(argv)
     llm = OllamaClient()
 
@@ -94,6 +106,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Found   : {loc.found}")
         print(f"Region  : {loc.region}")
         print(f"Details : {loc.details}")
+        return 0
+
+    if args.cmd in ("type", "click"):
+        live = getattr(args, "live", False)
+        ctrl = DesktopController(dry_run=not live)
+        if args.cmd == "type":
+            ctrl.type_text(args.text)
+        else:
+            ctrl.click(args.x, args.y)
+        print(f"mode: {'LIVE' if live else 'dry-run'}\n")
+        print(ctrl.summary())
         return 0
 
     # plan
